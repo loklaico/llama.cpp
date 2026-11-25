@@ -3197,14 +3197,27 @@ ggml_tensor * llm_graph_context::build_pos_bias(ggml_tensor * pos_bucket, ggml_t
     return pos_bias;
 }
 
-// learned cache transform: a layer that carries one stores its cache through it, so the fixed Hadamard rotation is
-// not applied on top (see blk.N.attn_k_lrot and blk.N.attn_v_lrot)
-static bool llm_layer_has_lrot_k(const llama_model & model, int il) {
-    return il >= 0 && (size_t) il < model.layers.size() && model.layers[il].attn_k_lrot != nullptr;
+// learned cache transform: a layer that carries one stores a 4-bit cache through it, and then the fixed Hadamard
+// rotation is not applied on top (see blk.N.attn_k_lrot and blk.N.attn_v_lrot). A layer whose own cache is not
+// 4-bit (16-bit, q8_0, ...) is computed exactly as without the transform.
+static bool llm_lrot_active(const llama_model & model, const llama_hparams & hparams, const llama_cparams & cparams, int il, bool is_k) {
+    if (il < 0 || (size_t) il >= model.layers.size()) {
+        return false;
+    }
+    if ((is_k ? model.layers[il].attn_k_lrot : model.layers[il].attn_v_lrot) == nullptr) {
+        return false;
+    }
+    const bool own_type = hparams.is_swa(il) && cparams.type_swa != GGML_TYPE_COUNT;
+    const ggml_type type = own_type ? cparams.type_swa : (is_k ? cparams.type_k : cparams.type_v);
+    return type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_1;
 }
 
-static bool llm_layer_has_lrot_v(const llama_model & model, int il) {
-    return il >= 0 && (size_t) il < model.layers.size() && model.layers[il].attn_v_lrot != nullptr;
+bool llm_graph_context::lrot_k(int il) const {
+    return llm_lrot_active(model, hparams, cparams, il, true);
+}
+
+bool llm_graph_context::lrot_v(int il) const {
+    return llm_lrot_active(model, hparams, cparams, il, false);
 }
 
 ggml_tensor * llm_graph_context::build_attn_mha(
@@ -3534,8 +3547,8 @@ ggml_tensor * llm_graph_context::build_attn(
             int       il) const {
     GGML_ASSERT(v_mla == nullptr);
 
-    auto * k_rot = llm_layer_has_lrot_k(model, il) ? nullptr : inp->self_k_rot[il];
-    auto * v_rot = llm_layer_has_lrot_v(model, il) ? nullptr : inp->self_v_rot[il];
+    auto * k_rot = lrot_k(il) ? nullptr : inp->self_k_rot[il];
+    auto * v_rot = lrot_v(il) ? nullptr : inp->self_v_rot[il];
 
     if (k_rot) {
         q_cur = llama_mul_mat_hadamard(ctx0, q_cur, k_rot);
@@ -3819,10 +3832,10 @@ static ggml_tensor * build_attn_iswa_impl(
     auto * k_rot = is_swa ? inp->self_k_rot_swa[il] : inp->self_k_rot[il];
     auto * v_rot = is_swa ? inp->self_v_rot_swa[il] : inp->self_v_rot[il];
 
-    if (llm_layer_has_lrot_k(gctx.model, il)) {
+    if (gctx.lrot_k(il)) {
         k_rot = nullptr;
     }
-    if (llm_layer_has_lrot_v(gctx.model, il)) {
+    if (gctx.lrot_v(il)) {
         v_rot = nullptr;
     }
 
