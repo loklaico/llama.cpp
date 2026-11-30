@@ -5,6 +5,8 @@
 #include "fattn-vec.cuh"
 #include "fattn.cuh"
 
+#include <cstdlib>
+
 #if !defined(GGML_USE_MUSA)
 
 // one list per group of ncols1 queries: a column is selected if any query of the group can see it
@@ -487,9 +489,96 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_head_size(ggml_backend_cuda_
     }
 }
 
+typedef void (* fattn_mma_q4_case_t)(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
+// MMA kernel that reads the q4_0 / q4_1 K/V data of dst directly, without the conversion of K and V to f16 that the
+// f16 kernels need on every call, nullptr if there is none for this case. It is for decoding one token at a time, where
+// that conversion of the whole cache costs more than the attention. The conditions are those of the f16 kernels with
+// the GQA optimization, for a single query token and more than 4 query heads per K/V head. With fewer the vector kernel
+// is the faster one, as it is for f16 (measured on Gemma 4 31B's sliding-window layers, 2 query heads per K/V head),
+// and it reads q4_0 / q4_1 directly as well. GGML_CUDA_FA_MMA_Q4_DISABLE=1 turns these kernels off.
+// The cases must match TYPES_KV_MMA_DIRECT in template-instances/generate_cu_files.py.
+static fattn_mma_q4_case_t ggml_cuda_get_fattn_mma_q4_case(const int cc, const ggml_tensor * dst) {
+#if defined(FLASH_ATTN_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    const ggml_tensor * Q    = dst->src[0];
+    const ggml_tensor * K    = dst->src[1];
+    const ggml_tensor * V    = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+
+    static const bool disabled = getenv("GGML_CUDA_FA_MMA_Q4_DISABLE") != nullptr;
+    if (disabled || !GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_AMPERE) {
+        return nullptr;
+    }
+    if (K->type != V->type) {
+        return nullptr;
+    }
+    if (!(K->type == GGML_TYPE_Q4_0 && GGML_CUDA_FA_Q4_0_Q4_0) && !(K->type == GGML_TYPE_Q4_1 && GGML_CUDA_FA_Q4_1_Q4_1)) {
+        return nullptr;
+    }
+    if (ggml_flash_attn_ext_has_bias(dst)) {
+        return nullptr;
+    }
+    if (Q->ne[1] != 1 || Q->ne[0] != K->ne[0] || V->ne[0] != K->ne[0] || Q->ne[2] % K->ne[2] != 0) {
+        return nullptr;
+    }
+    if (V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs))) {
+        return nullptr;
+    }
+
+    const int64_t n_kv = dst->src[5] ? dst->src[5]->ne[0] : K->ne[1];
+
+    float max_bias = 0.0f;
+    memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
+
+    if (!mask || mask->ne[2] != 1 || max_bias != 0.0f || n_kv % FATTN_KQ_STRIDE != 0) {
+        return nullptr;
+    }
+    for (const ggml_tensor * t : {Q, mask}) {
+        for (size_t i = 1; i < GGML_MAX_DIMS; ++i) {
+            if (t->nb[i] % 16 != 0) {
+                return nullptr;
+            }
+        }
+    }
+    // K/V are addressed in whole blocks
+    for (const ggml_tensor * t : {K, V}) {
+        for (size_t i = 1; i < GGML_MAX_DIMS; ++i) {
+            if (t->nb[i] % ggml_type_size(t->type) != 0) {
+                return nullptr;
+            }
+        }
+    }
+
+    const int  gqa_ratio = Q->ne[2] / K->ne[2];
+    const bool q4_1      = K->type == GGML_TYPE_Q4_1;
+
+    if (gqa_ratio <= 4 || gqa_ratio > 8) {
+        return nullptr;
+    }
+    if (Q->ne[0] == 256) {
+        return q4_1 ? ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 1, 8, GGML_TYPE_Q4_1, GGML_TYPE_Q4_1> :
+                      ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 1, 8, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0>;
+    }
+    if (Q->ne[0] == 512) {
+        return q4_1 ? ggml_cuda_flash_attn_ext_mma_f16_case<512, 512, 1, 8, GGML_TYPE_Q4_1, GGML_TYPE_Q4_1> :
+                      ggml_cuda_flash_attn_ext_mma_f16_case<512, 512, 1, 8, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0>;
+    }
+    return nullptr;
+#else
+    GGML_UNUSED_VARS(cc, dst);
+    return nullptr;
+#endif // defined(FLASH_ATTN_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+}
+
 static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
+
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    if (const fattn_mma_q4_case_t q4_case = ggml_cuda_get_fattn_mma_q4_case(cc, dst)) {
+        q4_case(ctx, dst);
+        return;
+    }
 
     if constexpr (GGML_CUDA_FA_F16_F16) {
         if (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16) {
@@ -784,6 +873,11 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return Q->ne[0] != 40 && Q->ne[0] != 72 ? BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_NONE;
     }
 
+    // A q4_0 / q4_1 cache is read directly by its MMA kernels when one token is decoded:
+    if (ggml_cuda_get_fattn_mma_q4_case(cc, dst) != nullptr) {
+        return BEST_FATTN_KERNEL_MMA_F16;
+    }
+
     // For small batch sizes the vector kernel may be preferable over the kernels optimized for large batch sizes:
     // 192 satisfies % 64 == 0 but has no vec instance (DKQ != DV); force it onto the MMA path.
     const bool can_use_vector_kernel = Q->ne[0] <= 256 && Q->ne[0] % 64 == 0 && Q->ne[0] != 192 && K->ne[1] % FATTN_KQ_STRIDE == 0;
@@ -903,10 +997,14 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
 
     switch (kernel) {
         case BEST_FATTN_KERNEL_TILE:
-        case BEST_FATTN_KERNEL_MMA_F16:
             need_f16_K = true;
             need_f16_V = true;
             break;
+        case BEST_FATTN_KERNEL_MMA_F16: {
+            const bool q4_direct = ggml_cuda_get_fattn_mma_q4_case(ggml_cuda_info().devices[device].cc, dst) != nullptr;
+            need_f16_K = !q4_direct;
+            need_f16_V = !q4_direct;
+        } break;
         case BEST_FATTN_KERNEL_VEC: {
             const bool f16_fallback = ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) == nullptr;
             need_f16_K = K->type == GGML_TYPE_F32 || f16_fallback;
