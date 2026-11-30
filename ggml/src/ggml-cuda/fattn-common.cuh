@@ -928,6 +928,114 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
     }
 };
 
+// 8 consecutive elements [e0, e0 + 8) of a row of q4_0 / q4_1 blocks as 4 half2, e0 a multiple of 8.
+// The arithmetic is that of dequantize_q4_0 / dequantize_q4_1 followed by the cast to half,
+// so the values are the ones that the conversion of the whole K/V tensor to f16 produces.
+template <typename block_t>
+static __device__ __forceinline__ void flash_attn_dequantize_q4_chunk(
+        const block_t * const __restrict__ row, const int e0, half2 * const __restrict__ vals) {
+    const block_t * const b = row + e0/32;
+    const int off   = e0 % 32;          // 0, 8, 16 or 24: elements 0-15 are the low nibbles, 16-31 the high nibbles
+    const int shift = off < 16 ? 0 : 4;
+    const uint16_t * const qs16 = (const uint16_t *) (b->qs + off % 16); // 2 quant bytes per load, blocks are 2-byte aligned
+    float d;
+    float m;
+    if constexpr (std::is_same_v<block_t, block_q4_1>) {
+        const float2 dm = __half22float2(b->dm);
+        d = dm.x;
+        m = dm.y;
+    } else {
+        static_assert(std::is_same_v<block_t, block_q4_0>, "unsupported K/V type");
+        d = __half2float(b->d);
+        m = -8.0f;
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int q = qs16[j];
+        float x0 = (q >>  shift     ) & 0xF;
+        float x1 = (q >> (shift + 8)) & 0xF;
+        if constexpr (std::is_same_v<block_t, block_q4_1>) {
+            x0 = (x0 * d) + m;
+            x1 = (x1 * d) + m;
+        } else {
+            x0 = (x0 + m) * d;
+            x1 = (x1 + m) * d;
+        }
+        vals[j] = make_half2(__float2half(x0), __float2half(x1));
+    }
+}
+
+// K/V rows of q4_0 / q4_1 blocks, dequantized to half2 while the tile is loaded, so that the MMA kernel reads a
+// quantized KV cache without converting all of it to f16 first. KV and stride_KV are in blocks, D2 in half2.
+// The values are those of the f16 conversion (see flash_attn_dequantize_q4_chunk). cp_async cannot dequantize.
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle, typename T_src>
+struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, use_sparse, KV_indirection, use_swizzle, T_src, half2> {
+    static __device__ __forceinline__ void load(
+            const T_src * const __restrict__ KV, half2 * const __restrict__ tile_KV, const int D2, const int stride_KV,
+            const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices) {
+        constexpr int cpy_nb = 16;
+        constexpr int cpy_ne = cpy_nb / 4; // half2 per chunk: 8 elements, always within one block
+
+        static_assert(std::is_same_v<T_src, block_q4_0> || std::is_same_v<T_src, block_q4_1>, "unsupported K/V type");
+        static_assert(!use_sparse, "sparse gather not implemented for quantized K/V");
+        static_assert(J % 8 == 0, "bad J");
+        static_assert((J/2) % cpy_ne == 0, "bad J");
+        GGML_UNUSED(indices);
+
+        const int chunks_per_row = D2 / cpy_ne;
+
+        auto load_step = [&] __device__ (const int n) {
+            const int stride_k = warp_size >> n;
+            if (stride_k == 0) {
+                return;
+            }
+
+            const int k0_start = stride_k == warp_size ? 0 : chunks_per_row - chunks_per_row % (2*stride_k);
+            const int k0_stop  =                             chunks_per_row - chunks_per_row % (1*stride_k);
+            const int stride_i = warp_size / stride_k;
+
+            if (k0_start == k0_stop) {
+                return;
+            }
+
+#pragma unroll
+            for (int i0 = 0; i0 < I; i0 += nwarps*stride_i) {
+                const int i = i0 + threadIdx.y*stride_i + (stride_k == warp_size ? 0 : threadIdx.x / stride_k);
+
+                if (i0 + nwarps*stride_i > I && i >= I) {
+                    break;
+                }
+
+#pragma unroll
+                for (int k0 = k0_start; k0 < k0_stop; k0 += stride_k) {
+                    const int k = k0 + (stride_k == warp_size ? threadIdx.x : threadIdx.x % stride_k);
+
+                    __align__(16) half2 vals[cpy_ne] = {{0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}};
+                    if (!oob_check || i < i_sup) {
+                        int64_t i_KV;
+                        if constexpr (KV_indirection) {
+                            i_KV = indices ? max(indices[k_VKQ_0 + i], 0) : k_VKQ_0 + i;
+                        } else {
+                            i_KV = k_VKQ_0 + i;
+                        }
+                        flash_attn_dequantize_q4_chunk(KV + i_KV*stride_KV, 2*k*cpy_ne, vals);
+                    }
+
+                    half2 * dst;
+                    if constexpr (use_swizzle) {
+                        dst = ggml_cuda_mma::swizzle<stride_tile>(tile_KV, i*stride_tile + k*cpy_ne, i);
+                    } else {
+                        dst = tile_KV + i*stride_tile + k*cpy_ne;
+                    }
+
+                    ggml_cuda_memcpy_1<cpy_nb>(dst, vals);
+                }
+            }
+        };
+        ggml_cuda_unroll<7>{}(load_step);
+    }
+};
+
 template <int warp_size, int nwarps, int I, int J, int stride_tile, bool use_cp_async, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle, typename T_src, typename T_dst>
 static __device__ __forceinline__ void flash_attn_load_tile(
         const T_src * const __restrict__ KV, T_dst * const __restrict__ tile_KV, const int D2, const int stride_KV,
@@ -941,8 +1049,25 @@ template <ggml_type type>
 static __host__ __device__ auto ggml_cuda_fattn_kv_dtype() {
     if constexpr (type == GGML_TYPE_F16) {
         return half2{};
+    } else if constexpr (type == GGML_TYPE_Q4_0) {
+        return block_q4_0{};
+    } else if constexpr (type == GGML_TYPE_Q4_1) {
+        return block_q4_1{};
     } else {
         static_assert(type == -1, "bad type");
+    }
+}
+
+// The K/V pointer of a row moved by h2 half2 values (2*h2 elements) along the row.
+// For q4_0 / q4_1 data the move must be a whole number of blocks.
+template <typename T>
+static __device__ __forceinline__ const T * flash_attn_kv_offset_h2(const T * const KV, const int h2) {
+    if constexpr (std::is_same_v<T, half2>) {
+        return KV + h2;
+    } else {
+        static_assert(std::is_same_v<T, block_q4_0> || std::is_same_v<T, block_q4_1>, "unsupported K/V type");
+        static_assert(QK4_0 == 32 && QK4_1 == 32, "bad block size");
+        return KV + (2*h2)/32;
     }
 }
 
