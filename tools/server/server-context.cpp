@@ -3987,7 +3987,35 @@ private:
         if (params_base.cont_batching || batch.size() == 0) {
             bool add_ok = true; // false means the batch is full, skip remaining slots
 
-            iterate(slots, [&](server_slot & slot) {
+            // Fill the batch from the slot with the fewest prompt tokens left. In slot order, a slot reading a long
+            // prompt took every batch until its prompt was done, and a short prompt in a later slot (often just the
+            // last few tokens it holds back for a checkpoint) waited for the whole read. Parents still come before
+            // children, as in iterate(slots, ...).
+            std::vector<server_slot *> prompt_order;
+            prompt_order.reserve(slots.size());
+            for (int pass = 0; pass < 2; ++pass) {
+                const size_t first = prompt_order.size();
+                for (auto & slot : slots) {
+                    const bool is_child = slot.is_processing() && slot.task->is_child();
+                    if (is_child == (pass == 1)) {
+                        prompt_order.push_back(&slot);
+                    }
+                }
+                // a slot that has not started its prompt yet may still hold an older prompt, so count its whole task
+                auto prompt_left = [](const server_slot * s) -> int64_t {
+                    if (s->state == SLOT_STATE_STARTED) {
+                        return s->task->n_tokens();
+                    }
+                    if (s->state == SLOT_STATE_PROCESSING_PROMPT) {
+                        return (int64_t) s->task->n_tokens() - (int64_t) s->prompt.n_tokens();
+                    }
+                    return INT64_MAX;
+                };
+                std::stable_sort(prompt_order.begin() + first, prompt_order.end(),
+                        [&](const server_slot * a, const server_slot * b) { return prompt_left(a) < prompt_left(b); });
+            }
+
+            iterate(prompt_order, [&](server_slot & slot) {
                 if (!add_ok || batch.size() >= n_batch) {
                     return; // batch is full, skip remaining slots
                 }
