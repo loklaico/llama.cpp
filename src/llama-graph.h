@@ -1135,6 +1135,8 @@ struct llm_graph_context {
     // cache is 4-bit)
     bool lrot_k(int il) const;
     bool lrot_v(int il) const;
+    // the layer holding that transform: layer il itself, or the target layer a shared-cache drafter reads
+    const llama_layer & lrot_layer(int il) const;
 
     const llama_ubatch  & ubatch;
 

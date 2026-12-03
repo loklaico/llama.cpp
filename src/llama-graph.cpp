@@ -5,6 +5,7 @@
 #include "llama-moe-cache.h"
 #include "llama-batch.h"
 #include "llama-cparams.h"
+#include "llama-context.h"
 #include "llama-sampler.h"
 
 #include "llama-kv-cache.h"
@@ -3200,16 +3201,41 @@ ggml_tensor * llm_graph_context::build_pos_bias(ggml_tensor * pos_bucket, ggml_t
 // learned cache transform: a layer that carries one stores a 4-bit cache through it, and then the fixed Hadamard
 // rotation is not applied on top (see blk.N.attn_k_lrot and blk.N.attn_v_lrot). A layer whose own cache is not
 // 4-bit (16-bit, q8_0, ...) is computed exactly as without the transform.
+// The layer whose cache layer il reads, with the model and context it belongs to: the layer itself, or for a drafter
+// that shares the target's cache (Gemma 4 assistant), the target layer it shares (as llama_model::create_memory maps
+// them). Its learned cache transform, if any, is the one the stored keys and values went through.
+struct llm_lrot_src {
+    const llama_model   * model;
+    const llama_cparams * cparams;
+    int                   il;
+};
+
+static llm_lrot_src llm_lrot_source(const llama_model & model, const llama_hparams & hparams, const llama_cparams & cparams, int il) {
+    if (model.arch == LLM_ARCH_GEMMA4_ASSISTANT && cparams.ctx_other != nullptr) {
+        const llama_model * other = llama_get_model(cparams.ctx_other);
+        const int n_layer_other = llama_model_n_layer(other);
+        return { other, &cparams.ctx_other->get_cparams(), hparams.is_swa(il) ? n_layer_other - 2 : n_layer_other - 1 };
+    }
+    return { &model, &cparams, il };
+}
+
 static bool llm_lrot_active(const llama_model & model, const llama_hparams & hparams, const llama_cparams & cparams, int il, bool is_k) {
-    if (il < 0 || (size_t) il >= model.layers.size()) {
+    const llm_lrot_src src = llm_lrot_source(model, hparams, cparams, il);
+    if (src.il < 0 || (size_t) src.il >= src.model->layers.size()) {
         return false;
     }
-    if ((is_k ? model.layers[il].attn_k_lrot : model.layers[il].attn_v_lrot) == nullptr) {
+    const auto & layer = src.model->layers[src.il];
+    if ((is_k ? layer.attn_k_lrot : layer.attn_v_lrot) == nullptr) {
         return false;
     }
-    const bool own_type = hparams.is_swa(il) && cparams.type_swa != GGML_TYPE_COUNT;
-    const ggml_type type = own_type ? cparams.type_swa : (is_k ? cparams.type_k : cparams.type_v);
+    const bool own_type = src.model->hparams.is_swa(src.il) && src.cparams->type_swa != GGML_TYPE_COUNT;
+    const ggml_type type = own_type ? src.cparams->type_swa : (is_k ? src.cparams->type_k : src.cparams->type_v);
     return type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_1;
+}
+
+const llama_layer & llm_graph_context::lrot_layer(int il) const {
+    const llm_lrot_src src = llm_lrot_source(model, hparams, cparams, il);
+    return src.model->layers[src.il];
 }
 
 bool llm_graph_context::lrot_k(int il) const {

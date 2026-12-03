@@ -4553,11 +4553,21 @@ llama_context * llama_init_from_model(
         return nullptr;
     }
 
+    // A drafter that shares the target's cache (Gemma 4 assistant) reads the target's cells as they are: it takes the
+    // target context's cache types, and the 4-bit rule below was already checked when the target was made.
+    const bool reads_other_cache = model->arch == LLM_ARCH_GEMMA4_ASSISTANT && params.ctx_other != nullptr;
+    if (reads_other_cache) {
+        const llama_cparams & other = params.ctx_other->get_cparams();
+        params.type_k   = other.type_k;
+        params.type_v   = other.type_v;
+        params.type_swa = other.type_swa;
+    }
+
     // A q4_0 or q4_1 attention cache is served only through the cache transform learned for that format (a rotation,
     // a scale and a centre per layer, carried by the model file or given with --kv-transform). The fixed rotation
     // alone loses more, so it is refused unless LLAMA_KV_Q4_FIXED_ROTATION=1 asks for it (measurements).
     // Sliding-window layers may have a cache type of their own (type_swa); the rule holds for each cache.
-    {
+    if (!reads_other_cache) {
         const auto is_q4 = [](ggml_type t) { return t == GGML_TYPE_Q4_0 || t == GGML_TYPE_Q4_1; };
         const char * env_fixed = getenv("LLAMA_KV_Q4_FIXED_ROTATION");
         bool has_base = false;
