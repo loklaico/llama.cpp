@@ -138,6 +138,23 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
         layer.wo          = create_tensor(tn(LLM_TENSOR_ATTN_OUT,    "weight", il), { n_embd_head_k * n_head, n_embd }, mtp_flags);
         layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", il), { n_embd_head_k }, mtp_flags);
         layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", il), { n_embd_head_k }, mtp_flags);
+        // learned cache transform of the MTP block's own cache (optional; carried by the MTP sidecar), as for the
+        // trunk's attention layers
+        {
+            const int     lflags = mtp_flags | TENSOR_NOT_REQUIRED;
+            const int64_t nkv    = n_embd_k_gqa / n_embd_head_k;
+            const int64_t hd     = n_embd_head_k;
+            layer.attn_k_lrot     = create_tensor(tn(LLM_TENSOR_ATTN_K_LROT,     "weight", il), { hd, hd },     lflags);
+            layer.attn_k_lrot_s   = create_tensor(tn(LLM_TENSOR_ATTN_K_LROT_S,   "weight", il), { hd, nkv },    lflags);
+            layer.attn_k_lrot_mu  = create_tensor(tn(LLM_TENSOR_ATTN_K_LROT_MU,  "weight", il), { hd, nkv },    lflags);
+            layer.attn_q_lrot_s   = create_tensor(tn(LLM_TENSOR_ATTN_Q_LROT_S,   "weight", il), { hd, n_head }, lflags);
+            layer.attn_v_lrot     = create_tensor(tn(LLM_TENSOR_ATTN_V_LROT,     "weight", il), { hd, hd },     lflags);
+            layer.attn_v_lrot_inv = create_tensor(tn(LLM_TENSOR_ATTN_V_LROT_INV, "weight", il), { hd, hd },     lflags);
+            layer.attn_v_lrot_s   = create_tensor(tn(LLM_TENSOR_ATTN_V_LROT_S,   "weight", il), { hd, nkv },    lflags);
+            layer.attn_v_lrot_mu  = create_tensor(tn(LLM_TENSOR_ATTN_V_LROT_MU,  "weight", il), { hd, nkv },    lflags);
+            layer.attn_o_lrot_s   = create_tensor(tn(LLM_TENSOR_ATTN_O_LROT_S,   "weight", il), { hd, n_head }, lflags);
+            layer.attn_o_lrot_mu  = create_tensor(tn(LLM_TENSOR_ATTN_O_LROT_MU,  "weight", il), { hd, n_head }, lflags);
+        }
 
         layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", il), {n_embd,   n_ff}, mtp_flags);
         layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", il), {  n_ff, n_embd}, mtp_flags);
@@ -664,6 +681,23 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
     Qcur = build_rope(Qcur, inp_pos, il);
     Kcur = build_rope(Kcur, inp_pos, il);
 
+    // learned cache transform of the MTP block's own cache, as in the trunk's attention:
+    // k' = ((k - mu) * s) R, q' = (q / s) R, v' = ((v - mu) * s) R; o = (o' R^T) / s + mu before the gate
+    const auto & lr = layer;
+    if (lrot_k(il)) {
+        Kcur = ggml_mul(ctx0, ggml_sub(ctx0, Kcur, lr.attn_k_lrot_mu), lr.attn_k_lrot_s);
+        Kcur = ggml_reshape_3d(ctx0, ggml_mul_mat(ctx0, lr.attn_k_lrot, ggml_reshape_2d(ctx0, llm_cont(ctx0, Kcur), n_embd_head, n_head_kv * n_tokens)),
+                               n_embd_head, n_head_kv, n_tokens);
+        Qcur = ggml_mul(ctx0, Qcur, lr.attn_q_lrot_s);
+        Qcur = ggml_reshape_3d(ctx0, ggml_mul_mat(ctx0, lr.attn_k_lrot, ggml_reshape_2d(ctx0, llm_cont(ctx0, Qcur), n_embd_head, n_head * n_tokens)),
+                               n_embd_head, n_head, n_tokens);
+    }
+    if (lrot_v(il)) {
+        Vcur = ggml_mul(ctx0, ggml_sub(ctx0, Vcur, lr.attn_v_lrot_mu), lr.attn_v_lrot_s);
+        Vcur = ggml_reshape_3d(ctx0, ggml_mul_mat(ctx0, lr.attn_v_lrot, ggml_reshape_2d(ctx0, llm_cont(ctx0, Vcur), n_embd_head, n_head_kv * n_tokens)),
+                               n_embd_head, n_head_kv, n_tokens);
+    }
+
     const float kq_scale = hparams.f_attention_scale == 0.0f
             ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
 
@@ -671,6 +705,11 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
             nullptr, nullptr,
             Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
     cb(cur, "mtp_attn_pregate", il);
+    if (lrot_v(il)) {
+        cur = ggml_mul_mat(ctx0, lr.attn_v_lrot_inv, ggml_reshape_2d(ctx0, llm_cont(ctx0, cur), n_embd_head, n_head * n_tokens));
+        cur = ggml_add(ctx0, ggml_mul(ctx0, ggml_reshape_3d(ctx0, cur, n_embd_head, n_head, n_tokens), lr.attn_o_lrot_s), lr.attn_o_lrot_mu);
+        cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, n_tokens);
+    }
 
     cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, gate));
     cur = build_lora_mm(layer.wo, cur);
