@@ -145,8 +145,34 @@ llama_model_gemma4_assistant::graph::graph(const llm_graph_params & params) :
         Qcur = build_rope(Qcur, inp_pos, il);
         cb(Qcur, "Qcur_pos", il);
 
-        cur = build_attn(inp_attn, model.layers[il].wo, nullptr,
-                Qcur, nullptr, nullptr, nullptr, nullptr, nullptr, hparams.f_attention_scale, il);
+        // The target's cells this layer reads went through the target layer's learned cache transform, if it has
+        // one at this cache type (Lokl): queries are taken into its key space as the target's own are, and the
+        // attention output out of its value space before the output projection, as the target's own layer does.
+        const bool lk = lrot_k(il);
+        const bool lv = lrot_v(il);
+        if (lk || lv) {
+            GGML_ASSERT(lrot_layer(il).attn_o_lrot_s == nullptr || lrot_layer(il).attn_o_lrot_s->ne[1] == n_head);
+            GGML_ASSERT(lrot_layer(il).attn_q_lrot_s == nullptr || lrot_layer(il).attn_q_lrot_s->ne[1] == n_head);
+        }
+        if (lk) {
+            const auto & lr = lrot_layer(il);
+            Qcur = ggml_mul(ctx0, Qcur, lr.attn_q_lrot_s);
+            Qcur = ggml_reshape_3d(ctx0, ggml_mul_mat(ctx0, lr.attn_k_lrot, ggml_reshape_2d(ctx0, llm_cont(ctx0, Qcur), n_embd_head, n_head * n_tokens)),
+                                   n_embd_head, n_head, n_tokens);
+        }
+        if (lv) {
+            const auto & lr = lrot_layer(il);
+            cur = build_attn(inp_attn, nullptr, nullptr,
+                    Qcur, nullptr, nullptr, nullptr, nullptr, nullptr, hparams.f_attention_scale, il);
+            // o = (o' R^T) / s + mu per query head, then the output projection
+            cur = ggml_mul_mat(ctx0, lr.attn_v_lrot_inv, ggml_reshape_2d(ctx0, llm_cont(ctx0, cur), n_embd_head, n_head * n_tokens));
+            cur = ggml_add(ctx0, ggml_mul(ctx0, ggml_reshape_3d(ctx0, cur, n_embd_head, n_head, n_tokens), lr.attn_o_lrot_s), lr.attn_o_lrot_mu);
+            cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, n_tokens);
+            cur = build_lora_mm(model.layers[il].wo, cur);
+        } else {
+            cur = build_attn(inp_attn, model.layers[il].wo, nullptr,
+                    Qcur, nullptr, nullptr, nullptr, nullptr, nullptr, hparams.f_attention_scale, il);
+        }
 
         if (il == n_layer_nextn - 1 && inp_out_ids) {
             cur  = ggml_get_rows(ctx0, cur,  inp_out_ids);
