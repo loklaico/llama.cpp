@@ -422,6 +422,12 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
 }
 
 void llama_kv_cache::clear(bool data) {
+    // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
+    // the cells belong to the cache this one mirrors (Lokl): clearing them here would empty that cache
+    if (other) {
+        return;
+    }
+
     for (uint32_t s = 0; s < n_stream; ++s) {
         v_cells[s].reset();
         v_heads[s] = 0;
