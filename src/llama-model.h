@@ -296,6 +296,15 @@ struct llama_layer {
     struct ggml_tensor * attn_v_lrot_mu = nullptr;
     struct ggml_tensor * attn_o_lrot_s = nullptr;
     struct ggml_tensor * attn_o_lrot_mu = nullptr;
+    // learned transform of a QSA selector cache (qwen4exp): raw keys k' = ((k - mu) * s) R, undone before pooling;
+    // pooled keys p' = (p * s_p) R_p and selector queries q' = (q / s_p) R_p, so every head score is unchanged
+    struct ggml_tensor * idx_k_lrot = nullptr;
+    struct ggml_tensor * idx_k_lrot_inv = nullptr;
+    struct ggml_tensor * idx_k_lrot_s = nullptr;
+    struct ggml_tensor * idx_k_lrot_mu = nullptr;
+    struct ggml_tensor * idx_p_lrot = nullptr;
+    struct ggml_tensor * idx_p_lrot_s = nullptr;
+    struct ggml_tensor * idx_q_lrot_s = nullptr;
     struct ggml_tensor * attn_out_norm   = nullptr;
     struct ggml_tensor * attn_out_norm_b = nullptr;
     struct ggml_tensor * attn_q_a_norm   = nullptr;
