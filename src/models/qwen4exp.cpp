@@ -272,11 +272,41 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
             layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", il), { n_embd_head_k }, flags);
             layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", il), { n_embd_head_k }, flags);
 
+            // learned cache transform (optional), as qwen35: the trunk's from the model file or --kv-transform,
+            // the MTP block's from its sidecar
+            {
+                const int     lflags = flags | TENSOR_NOT_REQUIRED;
+                const int64_t nkv    = n_embd_k_gqa / n_embd_head_k;
+                const int64_t hd     = n_embd_head_k;
+                layer.attn_k_lrot     = create_tensor(tn(LLM_TENSOR_ATTN_K_LROT,     "weight", il), { hd, hd },     lflags);
+                layer.attn_k_lrot_s   = create_tensor(tn(LLM_TENSOR_ATTN_K_LROT_S,   "weight", il), { hd, nkv },    lflags);
+                layer.attn_k_lrot_mu  = create_tensor(tn(LLM_TENSOR_ATTN_K_LROT_MU,  "weight", il), { hd, nkv },    lflags);
+                layer.attn_q_lrot_s   = create_tensor(tn(LLM_TENSOR_ATTN_Q_LROT_S,   "weight", il), { hd, n_head }, lflags);
+                layer.attn_v_lrot     = create_tensor(tn(LLM_TENSOR_ATTN_V_LROT,     "weight", il), { hd, hd },     lflags);
+                layer.attn_v_lrot_inv = create_tensor(tn(LLM_TENSOR_ATTN_V_LROT_INV, "weight", il), { hd, hd },     lflags);
+                layer.attn_v_lrot_s   = create_tensor(tn(LLM_TENSOR_ATTN_V_LROT_S,   "weight", il), { hd, nkv },    lflags);
+                layer.attn_v_lrot_mu  = create_tensor(tn(LLM_TENSOR_ATTN_V_LROT_MU,  "weight", il), { hd, nkv },    lflags);
+                layer.attn_o_lrot_s   = create_tensor(tn(LLM_TENSOR_ATTN_O_LROT_S,   "weight", il), { hd, n_head }, lflags);
+                layer.attn_o_lrot_mu  = create_tensor(tn(LLM_TENSOR_ATTN_O_LROT_MU,  "weight", il), { hd, n_head }, lflags);
+            }
+
             const int64_t idx_dim = hparams.indexer_head_size;
             layer.index_q_proj = create_tensor(tn(LLM_TENSOR_INDEXER_Q_PROJ, "weight", il), { n_embd, hparams.indexer_n_head * idx_dim }, flags);
             layer.index_k_proj = create_tensor(tn(LLM_TENSOR_INDEXER_K_PROJ, "weight", il), { n_embd, idx_dim }, flags);
             layer.index_q_norm = create_tensor(tn(LLM_TENSOR_INDEXER_Q_NORM, "weight", il), { idx_dim }, flags);
             layer.index_k_norm = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM, "weight", il), { idx_dim }, flags);
+
+            // learned transform of the selector cache (optional), see llama_layer::idx_k_lrot
+            {
+                const int lflags = flags | TENSOR_NOT_REQUIRED;
+                layer.idx_k_lrot     = create_tensor(tn(LLM_TENSOR_INDEXER_K_LROT,     "weight", il), { idx_dim, idx_dim }, lflags);
+                layer.idx_k_lrot_inv = create_tensor(tn(LLM_TENSOR_INDEXER_K_LROT_INV, "weight", il), { idx_dim, idx_dim }, lflags);
+                layer.idx_k_lrot_s   = create_tensor(tn(LLM_TENSOR_INDEXER_K_LROT_S,   "weight", il), { idx_dim },          lflags);
+                layer.idx_k_lrot_mu  = create_tensor(tn(LLM_TENSOR_INDEXER_K_LROT_MU,  "weight", il), { idx_dim },          lflags);
+                layer.idx_p_lrot     = create_tensor(tn(LLM_TENSOR_INDEXER_P_LROT,     "weight", il), { idx_dim, idx_dim }, lflags);
+                layer.idx_p_lrot_s   = create_tensor(tn(LLM_TENSOR_INDEXER_P_LROT_S,   "weight", il), { idx_dim },          lflags);
+                layer.idx_q_lrot_s   = create_tensor(tn(LLM_TENSOR_INDEXER_Q_LROT_S,   "weight", il), { idx_dim },          lflags);
+            }
         } else {
             create_merged(LLM_TENSOR_ATTN_QKV_GATE, LLM_TENSOR_ATTN_QKV, LLM_TENSOR_ATTN_GATE, n_embd, key_dim * 2 + value_dim, value_dim,
                     layer.wqkv_z, layer.wqkv, layer.wqkv_gate);
@@ -820,6 +850,12 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     return (llm_graph_input_kpool *) res->add_input(std::move(inp));
 }
 
+// The selector cache takes its learned transform only when it is stored at 4 bits (it is created with type_k); at
+// 16 or 8 bits it is computed exactly as without the transform.
+static bool qwen4exp_idx_lrot(const llama_layer & layer, const llama_cparams & cparams) {
+    return layer.idx_k_lrot != nullptr && (cparams.type_k == GGML_TYPE_Q4_0 || cparams.type_k == GGML_TYPE_Q4_1);
+}
+
 // QSA attends to the top blocks of compress_ratio cells plus the incomplete tail, like the glm5-next k-pool indexer
 // a block is scored by one pooled key: the mean of its raw indexer keys, normed and rotated to its first member
 ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
@@ -839,8 +875,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     GGML_ASSERT(hparams.dsv4_compress_ratios[il] == kpool);
 
     // cache rows store raw key | pooled key: pooling precedes norm and rotation, so the raw key gets neither
-    ggml_tensor * k_raw = build_lora_mm(model.layers[il].index_k_proj, cur);
+    const auto & ly   = model.layers[il];
+    const bool   lrot = qwen4exp_idx_lrot(ly, cparams);
+
+    ggml_tensor * k_raw = build_lora_mm(ly.index_k_proj, cur);
     cb(k_raw, "indexer_k_raw", il);
+    if (lrot) { // k' = ((k - mu) * s) R
+        k_raw = ggml_mul_mat(ctx0, ly.idx_k_lrot, ggml_mul(ctx0, ggml_sub(ctx0, k_raw, ly.idx_k_lrot_mu), ly.idx_k_lrot_s));
+    }
 
     ggml_tensor * pzero  = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, idx_dim, n_tokens), 0.0f);
     ggml_tensor * packed = ggml_reshape_3d(ctx0, ggml_concat(ctx0, k_raw, pzero, 0), 2*idx_dim, 1, n_tokens);
@@ -851,6 +893,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
 
     // pool only the blocks this ubatch completes or regroups
     ggml_tensor * rows = kpool_cache.gather_key_gate(inp_kpool->new_pool_flat);
+    if (lrot) { // k = (k' R^-1) / s + mu, only for the blocks pooled now
+        rows = ggml_add(ctx0, ggml_div(ctx0, ggml_mul_mat(ctx0, ly.idx_k_lrot_inv, rows), ly.idx_k_lrot_s), ly.idx_k_lrot_mu);
+    }
     rows = ggml_reshape_3d(ctx0, rows, idx_dim, kpool, n_new);
 
     // mean over the members; kpool is small, so summing slices beats a transpose plus sum_rows
@@ -866,6 +911,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     pooled_new = build_rope(pooled_new, inp_kpool->new_pool_pos, il);
     pooled_new = ggml_reshape_2d(ctx0, pooled_new, idx_dim, n_new);
     cb(pooled_new, "indexer_pool_k_new", il);
+    if (lrot) { // p' = (p * s_p) R_p; the queries below take (q / s_p) R_p, so q'.p' = q.p for every head
+        pooled_new = ggml_mul_mat(ctx0, ly.idx_p_lrot, ggml_mul(ctx0, pooled_new, ly.idx_p_lrot_s));
+    }
 
     // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
     // the older pools come from the rows earlier ubatches wrote
@@ -879,6 +927,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     q = build_norm(q, model.layers[il].index_q_norm, nullptr, LLM_NORM_RMS, il);
     q = build_rope(q, inp_pos, il);
     cb(q, "indexer_q", il);
+    if (lrot) {
+        q = ggml_reshape_3d(ctx0, ggml_mul_mat(ctx0, ly.idx_p_lrot,
+                ggml_reshape_2d(ctx0, llm_cont(ctx0, ggml_mul(ctx0, q, ly.idx_q_lrot_s)), idx_dim, n_idx_h * n_tokens)),
+                idx_dim, n_idx_h, n_tokens);
+    }
 
     // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
     // which is the lightning indexer with every head weight set to that scale
@@ -971,13 +1024,16 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         int                       il) {
     // rotate q/k/v before they reach a quantized cache, as the dense path does. the indexer
     // has already scored with its own query in build_qsa_sel, so the selection is unaffected.
-    if (inp->self_k_rot[il]) {
-        q_cur = llama_mul_mat_hadamard(ctx0, q_cur, inp->self_k_rot[il]);
-        k_cur = llama_mul_mat_hadamard(ctx0, k_cur, inp->self_k_rot[il]);
+    // a layer with a learned transform has had it applied in build_layer_attn instead
+    ggml_tensor * k_rot = lrot_k(il) ? nullptr : inp->self_k_rot[il];
+    ggml_tensor * v_rot = lrot_v(il) ? nullptr : inp->self_v_rot[il];
+    if (k_rot) {
+        q_cur = llama_mul_mat_hadamard(ctx0, q_cur, k_rot);
+        k_cur = llama_mul_mat_hadamard(ctx0, k_cur, k_rot);
     }
 
-    if (inp->self_v_rot[il]) {
-        v_cur = llama_mul_mat_hadamard(ctx0, v_cur, inp->self_v_rot[il]);
+    if (v_rot) {
+        v_cur = llama_mul_mat_hadamard(ctx0, v_cur, v_rot);
     }
 
     // these nodes are added to the graph together so that they are not reordered
@@ -1012,8 +1068,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     cb(cur, "kqv_out", il);
 
     // the rotation is its own inverse, so undo it on the value side of the output
-    if (inp->self_v_rot[il]) {
-        cur = llama_mul_mat_hadamard(ctx0, cur, inp->self_v_rot[il]);
+    if (v_rot) {
+        cur = llama_mul_mat_hadamard(ctx0, cur, v_rot);
     }
 
     return cur;
@@ -1069,6 +1125,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     Qcur = build_rope(Qcur, inp_pos, il);
     Kcur = build_rope(Kcur, inp_pos, il);
 
+    // learned cache transform: k' = ((k - mu) * s) R, q' = (q / s) R, v' = ((v - mu) * s) R
+    const auto & lr = lrot_layer(il);
+    if (lrot_k(il)) {
+        Kcur = ggml_mul(ctx0, ggml_sub(ctx0, Kcur, lr.attn_k_lrot_mu), lr.attn_k_lrot_s);
+        Kcur = ggml_reshape_3d(ctx0, ggml_mul_mat(ctx0, lr.attn_k_lrot, ggml_reshape_2d(ctx0, llm_cont(ctx0, Kcur), n_embd_head, n_head_kv * n_tokens)),
+                               n_embd_head, n_head_kv, n_tokens);
+        Qcur = ggml_mul(ctx0, Qcur, lr.attn_q_lrot_s);
+        Qcur = ggml_reshape_3d(ctx0, ggml_mul_mat(ctx0, lr.attn_k_lrot, ggml_reshape_2d(ctx0, llm_cont(ctx0, Qcur), n_embd_head, n_head * n_tokens)),
+                               n_embd_head, n_head, n_tokens);
+    }
+    if (lrot_v(il)) {
+        Vcur = ggml_mul(ctx0, ggml_sub(ctx0, Vcur, lr.attn_v_lrot_mu), lr.attn_v_lrot_s);
+        Vcur = ggml_reshape_3d(ctx0, ggml_mul_mat(ctx0, lr.attn_v_lrot, ggml_reshape_2d(ctx0, llm_cont(ctx0, Vcur), n_embd_head, n_head_kv * n_tokens)),
+                               n_embd_head, n_head_kv, n_tokens);
+    }
+
     cb(Qcur, "Qcur", il);
     cb(Kcur, "Kcur", il);
     cb(Vcur, "Vcur", il);
@@ -1083,6 +1155,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
     }
     cb(cur, "attn_pregate", il);
+    if (lrot_v(il)) {  // o = (o' R^T) / s + mu, per query head, before the output gate
+        cur = ggml_mul_mat(ctx0, lr.attn_v_lrot_inv, ggml_reshape_2d(ctx0, llm_cont(ctx0, cur), n_embd_head, n_head * n_tokens));
+        cur = ggml_add(ctx0, ggml_mul(ctx0, ggml_reshape_3d(ctx0, cur, n_embd_head, n_head, n_tokens), lr.attn_o_lrot_s), lr.attn_o_lrot_mu);
+        cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, n_tokens);
+    }
 
     ggml_tensor * gate_sigmoid = ggml_sigmoid(ctx0, gate);
     cb(gate_sigmoid, "gate_sigmoid", il);
