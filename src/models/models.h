@@ -3242,7 +3242,8 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
                     ggml_tensor ** sel_rows,
-                            int   il);
+                            int   il,
+                           bool   lrot); // the pooled keys carry the learned rotation (the selector cache's)
 
         ggml_tensor * build_layer_attn_linear(
              llm_graph_input_rs * inp,

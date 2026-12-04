@@ -342,7 +342,9 @@ static std::string llama_kv_transform_check(const std::string & fname_side, cons
     }
     for (int64_t i = 0; i < n_tensors; i++) {
         const std::string name = gguf_get_tensor_name(side.get(), i);
-        if (name.rfind("blk.", 0) != 0 || name.find(".attn_") == std::string::npos || name.find("_lrot") == std::string::npos) {
+        // attention cache (blk.N.attn_*_lrot*) and QSA selector cache (blk.N.indexer.*_lrot*) transforms
+        const bool part = name.find(".attn_") != std::string::npos || name.find(".indexer.") != std::string::npos;
+        if (name.rfind("blk.", 0) != 0 || !part || name.find("_lrot") == std::string::npos) {
             throw std::runtime_error(format("the KV-cache transform file %s holds tensor '%s', which is not part of a transform",
                 fname_side.c_str(), name.c_str()));
         }
