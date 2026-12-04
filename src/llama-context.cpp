@@ -4654,6 +4654,28 @@ llama_context * llama_init_from_model(
                 return nullptr;
             }
         }
+        // A QSA selector cache (qwen4exp) is created with type_k. At 4 bits it needs its own learned transform on every
+        // selector layer, as the attention cache does; it has no fixed rotation to fall back on.
+        if (model->arch == LLM_ARCH_QWEN4EXP && model->hparams.indexer_head_size > 0 && is_q4(params.type_k) &&
+                !(env_fixed != nullptr && atoi(env_fixed) != 0)) {
+            int n_sel = 0;
+            int n_lrot = 0;
+            for (uint32_t il = 0; il < model->hparams.n_layer() && il < model->layers.size(); ++il) {
+                if (model->hparams.is_recr(il)) {
+                    continue;
+                }
+                n_sel++;
+                if (model->layers[il].idx_k_lrot != nullptr && model->layers[il].idx_p_lrot != nullptr) {
+                    n_lrot++;
+                }
+            }
+            if (n_sel > 0 && n_lrot != n_sel) {
+                LLAMA_LOG_ERROR("%s: a %s selector cache is refused: the selector's learned transform covers %d of its %d layers. "
+                        "A 4-bit cache on this model needs the cache transform learned for its selector too\n",
+                        __func__, ggml_type_name(params.type_k), n_lrot, n_sel);
+                return nullptr;
+            }
+        }
     }
 
     const bool fp8_cache = params.type_k == GGML_TYPE_F8_E4M3 || params.type_v == GGML_TYPE_F8_E4M3;
