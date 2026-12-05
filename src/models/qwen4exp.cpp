@@ -1118,6 +1118,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens);
     cb(gate, "gate_reshaped", il);
 
+    // the output gate is computed before the attention, so that the gating multiply follows the output's inverse
+    // cache transform directly in the graph (on Metal the two run as one dispatch, see GGML_METAL_FUSION_MUL_MAT_AFFINE)
+    ggml_tensor * gate_sigmoid = ggml_sigmoid(ctx0, gate);
+    cb(gate_sigmoid, "gate_sigmoid", il);
+    ggml_build_forward_expand(gf, gate_sigmoid);
+
     Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
 
     // Apply IMRoPE
@@ -1159,9 +1165,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
         cur = ggml_add(ctx0, ggml_mul(ctx0, ggml_reshape_3d(ctx0, cur, n_embd_head, n_head, n_tokens), lr.attn_o_lrot_s), lr.attn_o_lrot_mu);
         cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, n_tokens);
     }
-
-    ggml_tensor * gate_sigmoid = ggml_sigmoid(ctx0, gate);
-    cb(gate_sigmoid, "gate_sigmoid", il);
 
     cur = ggml_mul(ctx0, cur, gate_sigmoid);
     cb(cur, "attn_gated", il);

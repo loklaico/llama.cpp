@@ -1304,6 +1304,38 @@ int ggml_metal_op_set_rows(ggml_metal_op_t ctx, int idx) {
 
     const int32_t nk0 = ne0/ggml_blck_size(op->type);
 
+    if (ggml_metal_set_rows_use_sg(op)) {
+        // one simdgroup per block, the blocks of all rows of a slice numbered row by row
+        ggml_metal_kargs_set_rows args = {
+            /*.nk0  =*/ nk0,
+            /*.ne01 =*/ ne01,
+            /*.nb01 =*/ nb01,
+            /*.nb02 =*/ nb02,
+            /*.nb03 =*/ nb03,
+            /*.ne11 =*/ ne11,
+            /*.ne12 =*/ ne12,
+            /*.nb10 =*/ nb10,
+            /*.nb11 =*/ nb11,
+            /*.nb12 =*/ nb12,
+            /*.nb1  =*/ nb1,
+            /*.nb2  =*/ nb2,
+            /*.nb3  =*/ nb3,
+        };
+
+        const int64_t nblk = (int64_t) nk0*ne01;
+        const int     nsg  = (int) std::min<int64_t>(std::max<int64_t>(nblk, 1), std::min(8, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline)/32));
+
+        ggml_metal_encoder_set_pipeline(enc, pipeline);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         3);
+
+        ggml_metal_encoder_dispatch_threadgroups(enc, (nblk + nsg - 1)/nsg, ne02, ne03, 32, nsg, 1);
+
+        return 1;
+    }
+
     int nth = 32; // SIMD width
 
     while (nth < nk0 && nth < ggml_metal_pipeline_max_theads_per_threadgroup(pipeline)) {
@@ -2721,13 +2753,22 @@ static int ggml_metal_op_mul_mat_affine(ggml_metal_op_t ctx, int idx, int n_fuse
 
     int aff;
 
+    // the gate of the output form 5, (R x) * s + mu, then times g
+    const ggml_tensor * g = nullptr;
+
     if (post) {
-        GGML_ASSERT(n_fuse == 3);
+        GGML_ASSERT(n_fuse == 3 || n_fuse == 4);
 
         x   = mm->src[1];
         s   = ctx->node(idx + 1)->src[1];
         mu  = ctx->node(idx + 2)->src[1];
         aff = ctx->node(idx + 1)->op == GGML_OP_DIV ? 4 : 3;
+
+        if (n_fuse == 4) {
+            GGML_ASSERT(aff == 3);
+            g   = ctx->node(idx + 3)->src[1];
+            aff = 5;
+        }
     } else {
         GGML_ASSERT(n_fuse == 2 || n_fuse == 3);
 
@@ -2800,6 +2841,7 @@ static int ggml_metal_op_mul_mat_affine(ggml_metal_op_t ctx, int idx, int n_fuse
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(dst),        3);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(s),          4);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(mu),         5);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(g ? g : mu), 6);
 
     ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + r0ptg - 1)/r0ptg, (ne11 + r1ptg - 1)/r1ptg, 1, 32, nsg, 1);
 

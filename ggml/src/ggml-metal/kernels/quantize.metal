@@ -533,6 +533,73 @@ template [[host_name("kernel_set_rows_bf16_i64_bf16")]] kernel set_rows_f_t kern
 template [[host_name("kernel_set_rows_bf16_i32_bf16")]] kernel set_rows_f_t kernel_set_rows_f<bfloat, int32_t, bfloat>;
 #endif
 
+// q4_1 rows with one simdgroup per block of 32 values: each thread holds one value, the minimum and the maximum are
+// reduced over the simdgroup and the 4-bit codes are packed with a shuffle. the same operations as quantize_q4_1, so the
+// same blocks, but no thread walks a block alone: kernel_set_rows_q32 gives each block to one thread, which reads its 32
+// values one after the other and writes the 16 bytes one at a time. that is bound by the latency when the cache takes
+// a single token's row (a decoded token: 16 blocks of a 512-value K or V row, 8 of a selector row, 10 layers)
+// dispatch: threadgroups of (32, nsg), the blocks of all rows numbered row by row
+template<typename TI>
+kernel void kernel_set_rows_q4_1_sg(
+        constant ggml_metal_kargs_set_rows & args,
+        device const  void * src0,
+        device const  void * src1,
+        device       float * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort3 ntg  [[threads_per_threadgroup]]) {
+#pragma METAL fp math_mode(safe)
+    const int32_t i03 = tgpig.z;
+    const int32_t i02 = tgpig.y;
+
+    const int32_t i12 = i03%args.ne12;
+    const int32_t i11 = i02%args.ne11;
+
+    // the block of this simdgroup (the same for all its threads)
+    const int32_t ib  = tgpig.x*ntg.y + sgitg;
+    const int32_t i01 = ib/args.nk0;
+    const int32_t ind = ib%args.nk0;
+
+    if (i01 >= args.ne01) {
+        return;
+    }
+
+    const TI i1 = ((const device TI *) ((const device char *) src1 + i01*args.nb10 + i11*args.nb11 + i12*args.nb12))[0];
+
+          device block_q4_1 * dst_row = (      device block_q4_1 *) ((      device char *) dst  +  i1*args.nb1  + i02*args.nb2  + i03*args.nb3);
+    const device float      * src_row = (const device float      *) ((const device char *) src0 + i01*args.nb01 + i02*args.nb02 + i03*args.nb03);
+
+    const float v = src_row[QK4_1*ind + tiisg];
+
+    const float min = simd_min(v);
+    const float max = simd_max(v);
+
+    const float d  = (max - min) / ((1 << 4) - 1);
+    const float id = d ? 1.0f/d : 0.0f;
+
+    const float   x  = (v - min)*id;
+    const uint8_t xi = MIN(15, (int8_t)(x + 0.5f));
+
+    // the code of value j + 16 goes into the high nibble of byte j
+    const uint xh = simd_shuffle_down((uint) xi, 16);
+
+    device block_q4_1 & b = dst_row[ind];
+
+    if (tiisg == 0) {
+        b.d = d;
+        b.m = min;
+    }
+    if (tiisg < QK4_1/2) {
+        b.qs[tiisg] = xi | (uint8_t) (xh << 4);
+    }
+}
+
+typedef decltype(kernel_set_rows_q4_1_sg<int64_t>) set_rows_q4_1_sg_t;
+
+template [[host_name("kernel_set_rows_q4_1_sg_f32_i64")]] kernel set_rows_q4_1_sg_t kernel_set_rows_q4_1_sg<int64_t>;
+template [[host_name("kernel_set_rows_q4_1_sg_f32_i32")]] kernel set_rows_q4_1_sg_t kernel_set_rows_q4_1_sg<int32_t>;
+
 typedef decltype(kernel_set_rows_q32<float, int64_t, block_q8_0, quantize_q8_0>) set_rows_q32_t;
 
 template [[host_name("kernel_set_rows_f32_i64_q8_0")]]   kernel set_rows_q32_t kernel_set_rows_q32<float, int64_t, block_q8_0,   quantize_q8_0>;
