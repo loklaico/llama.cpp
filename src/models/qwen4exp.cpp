@@ -679,7 +679,11 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     e_norm = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, e_norm, n_embd, 1, n_tokens), n_embd, hc, n_tokens, 1);
     cb(e_norm, "mtp_enorm", il);
 
-    ggml_tensor * res_hc = build_lora_mm(layer.nextn.eh_proj, ggml_concat(ctx0, e_norm, h_norm, 0)); // [n_embd, hc, n_tokens]
+    // one [2*n_embd, hc*n_tokens] matrix: as [2*n_embd, hc, n_tokens] Metal multiplies it as n_tokens batches of hc
+    // vectors with its few-vector kernel, ~7x slower than its matrix kernel on a 512-token batch (one draft step is
+    // the same hc vectors either way)
+    ggml_tensor * eh_in  = ggml_reshape_2d(ctx0, ggml_concat(ctx0, e_norm, h_norm, 0), 2*n_embd, hc*n_tokens);
+    ggml_tensor * res_hc = ggml_reshape_3d(ctx0, build_lora_mm(layer.nextn.eh_proj, eh_in), n_embd, hc, n_tokens);
     cb(res_hc, "mtp_eh_proj", il);
 
     hc_mix attn_mix = build_hc_mix(res_hc, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject, layer.hc_attn_down_inject, il);
