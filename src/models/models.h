@@ -3193,13 +3193,19 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * inject,
                             int   il);
 
+        // q_rows: the rows whose attention output is used (null: all). The cache writes take every row; the query
+        // side (indexer scores, selection, attention) runs only on q_rows, and the result has q_rows' rows
         ggml_tensor * build_layer_attn(
               llm_graph_input_attn_kv * inp_attn,
   const llama_memory_hybrid_idx_context * mctx_hyb,
           llm_graph_input_kpool * inp_kpool,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
-                            int   il);
+                            int   il,
+                    ggml_tensor * q_rows = nullptr);
+
+        // the positions of the rows q_rows of the ubatch, n_pos_per_embd of them each, laid out as inp_pos
+        ggml_tensor * build_pos_rows(ggml_tensor * inp_pos, ggml_tensor * q_rows);
 
         // dense self-attention over the cells the QSA mask keeps, or over the per-token lists of sel_rows
         ggml_tensor * build_attn_qsa(
@@ -3219,16 +3225,19 @@ struct llama_model_qwen4exp : public llama_model_base {
         // without memory: the ubatch holds the whole sequence, the cells are its tokens
         llm_graph_input_kpool * build_inp_kpool_no_mem();
 
-        // QSA: the additive mask [n_kv, n_tokens] of the top blocks and the tail
+        // QSA: the additive mask [n_kv, n_tokens] of the top blocks and the tail ([n_kv, n_q] for the rows q_rows;
+        // the selector keys of every row are written either way)
         // with inp_kpool->n_group > 0: the selected cells per group of n_group tokens in sel_rows [n_res, n_groups]
         // and each token's mask over its group's list [n_res, n_groups*n_group], the last group padded with -inf rows
+        // (with q_rows: the groups and masks of those rows)
         ggml_tensor * build_qsa_sel(
   const llama_memory_hybrid_idx_context * mctx_hyb,
           llm_graph_input_kpool * inp_kpool,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
                     ggml_tensor ** sel_rows,
-                            int   il);
+                            int   il,
+                    ggml_tensor * q_rows = nullptr);
 
         ggml_tensor * build_qsa_sel_no_mem(
           llm_graph_input_kpool * inp_kpool,
@@ -3243,7 +3252,8 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * inp_pos,
                     ggml_tensor ** sel_rows,
                             int   il,
-                           bool   lrot); // the pooled keys carry the learned rotation (the selector cache's)
+                           bool   lrot, // the pooled keys carry the learned rotation (the selector cache's)
+                    ggml_tensor * q_rows = nullptr);
 
         ggml_tensor * build_layer_attn_linear(
              llm_graph_input_rs * inp,
