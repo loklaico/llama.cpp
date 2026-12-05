@@ -182,7 +182,12 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_set_rows(ggml_me
     const auto tidx = op->src[1]->type;
     const auto tdst = op->type;
 
-    snprintf(base, 256, "kernel_set_rows_%s_%s_%s", ggml_type_name(tsrc), ggml_type_name(tidx), ggml_type_name(tdst));
+    if (ggml_metal_set_rows_use_sg(op)) {
+        // one simdgroup per block of 32 values (kernel_set_rows_q4_1_sg)
+        snprintf(base, 256, "kernel_set_rows_%s_sg_%s_%s", ggml_type_name(tdst), ggml_type_name(tsrc), ggml_type_name(tidx));
+    } else {
+        snprintf(base, 256, "kernel_set_rows_%s_%s_%s", ggml_type_name(tsrc), ggml_type_name(tidx), ggml_type_name(tdst));
+    }
     snprintf(name, 256, "%s", base);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
