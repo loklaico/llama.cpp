@@ -2706,7 +2706,8 @@ static int ggml_metal_op_mul_mat_mma(ggml_metal_op_t ctx, int idx) {
 }
 
 // a small dense F32 matrix times a few vectors with the elementwise operations around it, in a single dispatch:
-//   [SUB +] MUL + MUL_MAT (post == false) or MUL_MAT + MUL + ADD (post == true), n_fuse nodes from idx on
+//   [SUB +] MUL + MUL_MAT (post == false) or MUL_MAT + MUL or DIV + ADD (post == true), n_fuse nodes from idx on
+// the scale and the shift have the layout of the vectors or are a single vector for all of them
 // the fusion table has checked the shapes (ggml_metal_fusion_check_mul_mat_affine)
 static int ggml_metal_op_mul_mat_affine(ggml_metal_op_t ctx, int idx, int n_fuse, bool post) {
     ggml_metal_library_t lib = ctx->lib;
@@ -2727,7 +2728,7 @@ static int ggml_metal_op_mul_mat_affine(ggml_metal_op_t ctx, int idx, int n_fuse
         x   = mm->src[1];
         s   = ctx->node(idx + 1)->src[1];
         mu  = ctx->node(idx + 2)->src[1];
-        aff = 3;
+        aff = ctx->node(idx + 1)->op == GGML_OP_DIV ? 4 : 3;
     } else {
         GGML_ASSERT(n_fuse == 2 || n_fuse == 3);
 
@@ -2741,8 +2742,12 @@ static int ggml_metal_op_mul_mat_affine(ggml_metal_op_t ctx, int idx, int n_fuse
 
     const int32_t ne00 = mm->src[0]->ne[0];
     const int32_t ne01 = mm->src[0]->ne[1];
-    const int32_t ne11 = s->ne[1];
+    const int32_t ne11 = mm->src[1]->ne[1];
 
+    // a single scale and shift vector for all vectors
+    const bool bc = s->ne[1] == 1 && ne11 > 1;
+
+    GGML_ASSERT(s->ne[1] == ne11 || s->ne[1] == 1);
     GGML_ASSERT(ggml_metal_op_mul_mat_use_ext_affine(mm, ne11));
 
     // !! sync with the few-vector branch of ggml_metal_op_mul_mat: the same threads sum in the same order !!
@@ -2766,7 +2771,7 @@ static int ggml_metal_op_mul_mat_affine(ggml_metal_op_t ctx, int idx, int n_fuse
         default: r1ptg = 4; break;
     };
 
-    auto pipeline = ggml_metal_library_get_pipeline_mul_mv_ext_aff(lib, nsg, nxpsg, r1ptg, aff);
+    auto pipeline = ggml_metal_library_get_pipeline_mul_mv_ext_aff(lib, nsg, nxpsg, r1ptg, aff, bc);
 
     ggml_metal_kargs_mul_mv_ext args = {
         /*.ne00  =*/ ne00,
