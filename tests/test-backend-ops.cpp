@@ -9485,6 +9485,7 @@ enum mul_mat_affine_mode {
     MUL_MAT_AFFINE_SHIFT_SCALE_IN, // R ((x - mu) * s)
     MUL_MAT_AFFINE_OUT,            // (R x) * s + mu
     MUL_MAT_AFFINE_IN_TWICE,       // R ((x - mu) * s) + ((x - mu) * s): the scaled vectors are read twice, no fusion
+    MUL_MAT_AFFINE_OUT_DIV,        // (R x) / s + mu
 };
 
 static std::string var_to_str(mul_mat_affine_mode mode) {
@@ -9493,6 +9494,7 @@ static std::string var_to_str(mul_mat_affine_mode mode) {
         case MUL_MAT_AFFINE_SHIFT_SCALE_IN: return "R((x-mu)*s)";
         case MUL_MAT_AFFINE_OUT:            return "(Rx)*s+mu";
         case MUL_MAT_AFFINE_IN_TWICE:       return "R(y)+y";
+        case MUL_MAT_AFFINE_OUT_DIV:        return "(Rx)/s+mu";
     }
     return "unknown";
 }
@@ -9506,12 +9508,13 @@ struct test_mul_mat_affine : public test_case {
     const int64_t n_tokens;
     const mul_mat_affine_mode mode;
     const bool reshape;
+    const bool bcast; // one scale and shift vector for all the vectors
 
-    test_mul_mat_affine(int64_t d, int64_t n, int64_t n_tokens, mul_mat_affine_mode mode, bool reshape)
-        : d(d), n(n), n_tokens(n_tokens), mode(mode), reshape(reshape) {}
+    test_mul_mat_affine(int64_t d, int64_t n, int64_t n_tokens, mul_mat_affine_mode mode, bool reshape, bool bcast = false)
+        : d(d), n(n), n_tokens(n_tokens), mode(mode), reshape(reshape), bcast(bcast) {}
 
     std::string vars() override {
-        return VARS_TO_STR5(d, n, n_tokens, mode, reshape);
+        return VARS_TO_STR6(d, n, n_tokens, mode, reshape, bcast);
     }
 
     std::string op_desc(ggml_tensor * t) override {
@@ -9528,8 +9531,9 @@ struct test_mul_mat_affine : public test_case {
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * r  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d, d);
         ggml_tensor * x  = reshape ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d, n, n_tokens) : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d, n*n_tokens);
-        ggml_tensor * s  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d, reshape ? n : n*n_tokens);
-        ggml_tensor * mu = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d, reshape ? n : n*n_tokens);
+        ggml_tensor * s  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d, bcast ? 1 : reshape ? n : n*n_tokens);
+        ggml_tensor * mu = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d, bcast ? 1 : reshape ? n : n*n_tokens);
+        ggml_set_name(s, "s");
 
         auto as_2d = [&](ggml_tensor * t) { return reshape ? ggml_reshape_2d(ctx, t, d, n*n_tokens) : t; };
         auto as_3d = [&](ggml_tensor * t) { return reshape ? ggml_reshape_3d(ctx, t, d, n, n_tokens) : t; };
@@ -9550,10 +9554,24 @@ struct test_mul_mat_affine : public test_case {
                     ggml_tensor * y = ggml_mul(ctx, ggml_sub(ctx, x, mu), s);
                     out = ggml_add(ctx, as_3d(ggml_mul_mat(ctx, r, as_2d(y))), y);
                 } break;
+            case MUL_MAT_AFFINE_OUT_DIV:
+                out = ggml_add(ctx, ggml_div(ctx, as_3d(ggml_mul_mat(ctx, r, as_2d(x))), s), mu);
+                break;
         }
         ggml_set_name(out, "out");
 
         return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "s") == 0) {
+                // scales as a learned transform has them, away from 0 (the divide form)
+                init_tensor_uniform(t, 0.5f, 1.5f);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
     }
 };
 
@@ -14101,9 +14119,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 32, 509, 2112, {1, 1}, {1, 1}));
 
     // a small dense matrix times a few heads with a scale and a shift around it: the numbers of vectors that are
-    // fused (2 to 5, 17 to 32), that are not (1, 6, 16, 33), several tokens (not fused), with and without the
-    // reshapes that a model puts next to the mat-mul
-    for (mul_mat_affine_mode mode : { MUL_MAT_AFFINE_SCALE_IN, MUL_MAT_AFFINE_SHIFT_SCALE_IN, MUL_MAT_AFFINE_OUT, MUL_MAT_AFFINE_IN_TWICE }) {
+    // fused (1 to 32), that are not (33), several tokens (not fused unless the scale is shared), with and without the
+    // reshapes that a model puts next to the mat-mul, and one scale and shift vector shared by all vectors
+    for (mul_mat_affine_mode mode : { MUL_MAT_AFFINE_SCALE_IN, MUL_MAT_AFFINE_SHIFT_SCALE_IN, MUL_MAT_AFFINE_OUT, MUL_MAT_AFFINE_IN_TWICE, MUL_MAT_AFFINE_OUT_DIV }) {
         for (bool reshape : { false, true }) {
             for (int64_t d : { 128, 256, 512 }) {
                 for (int64_t n : { 1, 2, 3, 4, 5, 6, 16, 17, 24, 32, 33 }) {
@@ -14115,6 +14133,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             // not a small square matrix of the supported sizes
             test_cases.emplace_back(new test_mul_mat_affine(64,   4, 1, mode, reshape));
             test_cases.emplace_back(new test_mul_mat_affine(1024, 4, 1, mode, reshape));
+            // one scale and shift vector for all (Qwen 4's selector: 1 key or 4 query heads of 128, 4 pooled rows)
+            for (int64_t d : { 128, 256 }) {
+                for (int64_t n : { 1, 2, 4, 16 }) {
+                    test_cases.emplace_back(new test_mul_mat_affine(d, n, 1, mode, reshape, true));
+                }
+                test_cases.emplace_back(new test_mul_mat_affine(d, 1, 7, mode, reshape, true));
+                test_cases.emplace_back(new test_mul_mat_affine(d, 4, 3, mode, reshape, true));
+            }
         }
     }
 

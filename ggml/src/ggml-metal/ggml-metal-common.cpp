@@ -159,9 +159,11 @@ bool ggml_metal_op_mul_mat_may_use_mma(const struct ggml_tensor * op) {
     return ggml_metal_mul_mv_mma_type_supported(op->src[0]->type) && op->src[1]->type == GGML_TYPE_F32;
 }
 
-// !! sync with the choice of the kernel in ggml_metal_op_mul_mat !!
-// the fused kernel sums in the order of kernel_mul_mv_ext_f32_f32_r1_N, so it is only used for the numbers of vectors
-// that go to that kernel on every device: 2 to 5 (6 to 16 can go to the few-row MMA kernels) and 17 to 32
+// the fused kernel sums in the order of kernel_mul_mv_ext_f32_f32_r1_N. for 2 to 5 and 17 to 32 vectors the separate
+// MUL_MAT goes to that kernel on every device, so the fused results are bit-identical to the separate kernels; for 1
+// vector (mat-vec kernel) and 6 to 16 (can go to the few-row MMA kernels) the fused product sums in another order and
+// the results differ by rounding. those counts are fused too: a learned cache transform with 16 query heads (Qwen 4)
+// and its selector's single key vector run their chains on them, and the dispatches cost more than the arithmetic
 bool ggml_metal_op_mul_mat_use_ext_affine(const struct ggml_tensor * op, int64_t n_vec) {
     const ggml_tensor * src0 = op->src[0];
     const ggml_tensor * src1 = op->src[1];
@@ -184,7 +186,7 @@ bool ggml_metal_op_mul_mat_use_ext_affine(const struct ggml_tensor * op, int64_t
         return true;
     }
 
-    return (n_vec >= 2 && n_vec <= 5) || (n_vec > 16 && n_vec <= 32);
+    return n_vec >= 1 && n_vec <= 32;
 }
 
 // represents a memory range (i.e. an interval from a starting address p0 to an ending address p1 in a given buffer pb)

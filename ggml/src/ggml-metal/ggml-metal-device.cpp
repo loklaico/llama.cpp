@@ -863,12 +863,12 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_ext(ggml_
 
 // the few-vector kernel for a dense F32 matrix with the elementwise operations around the product fused into it
 // aff: 1 - scaled vectors, 2 - shifted and scaled vectors, 3 - scaled and shifted result
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_ext_aff(ggml_metal_library_t lib, int nsg, int nxpsg, int r1ptg, int aff) {
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_ext_aff(ggml_metal_library_t lib, int nsg, int nxpsg, int r1ptg, int aff, bool bc) {
     char base[256];
     char name[256];
 
     snprintf(base, 256, "kernel_mul_mv_ext_f32_f32_aff_r1_%d", r1ptg);
-    snprintf(name, 256, "%s_nsg=%d_nxpsg=%d_aff=%d", base, nsg, nxpsg, aff);
+    snprintf(name, 256, "%s_nsg=%d_nxpsg=%d_aff=%d_bc=%d", base, nsg, nxpsg, aff, bc);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -877,6 +877,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_ext_aff(g
         ggml_metal_cv_set_int16(cv, nsg,   FC_MUL_MV + 0);
         ggml_metal_cv_set_int16(cv, nxpsg, FC_MUL_MV + 1);
         ggml_metal_cv_set_int16(cv, aff,   FC_MUL_MV + 6);
+        ggml_metal_cv_set_bool (cv, bc,    FC_MUL_MV + 7);
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 
