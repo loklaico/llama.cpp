@@ -727,9 +727,10 @@ kernel void kernel_flash_attn_ext_vec(
 // when changing it
 //
 // requires (enforced by the host): ne01 == 1, ne11 % 32 == 0, no ALiBi bias, no K/V row lists
-constant bool FC_flash_attn_ext_dec_has_mask  [[function_constant(FC_FLASH_ATTN_EXT_DEC + 0)]];
-constant bool FC_flash_attn_ext_dec_has_sinks [[function_constant(FC_FLASH_ATTN_EXT_DEC + 1)]];
-constant bool FC_flash_attn_ext_dec_has_scap  [[function_constant(FC_FLASH_ATTN_EXT_DEC + 2)]];
+constant bool FC_flash_attn_ext_dec_has_mask   [[function_constant(FC_FLASH_ATTN_EXT_DEC + 0)]];
+constant bool FC_flash_attn_ext_dec_has_sinks  [[function_constant(FC_FLASH_ATTN_EXT_DEC + 1)]];
+constant bool FC_flash_attn_ext_dec_has_scap   [[function_constant(FC_FLASH_ATTN_EXT_DEC + 2)]];
+constant bool FC_flash_attn_ext_dec_has_sparse [[function_constant(FC_FLASH_ATTN_EXT_DEC + 3)]]; // kernel_flash_attn_ext_decg only
 
 constant int32_t FC_flash_attn_ext_dec_nsg [[function_constant(FC_FLASH_ATTN_EXT_DEC + 10)]];
 constant int32_t FC_flash_attn_ext_dec_nwg [[function_constant(FC_FLASH_ATTN_EXT_DEC + 11)]];
@@ -1121,6 +1122,12 @@ kernel void kernel_flash_attn_ext_dec(
 // the dequantized values are rounded to half, as in the kernels above, so the results differ from them only by
 // the order of the summations. the workgroups are reduced by kernel_flash_attn_ext_vec_reduce
 //
+// sparse (FC_flash_attn_ext_dec_has_sparse, the n_kv_max hint): the rows are read through the list of the finite
+// mask entries of the query row that kernel_flash_attn_ext_vec_idx builds (ascending, padded with -1 at the end),
+// args.ne11 is then the padded length of the list. a block of C list entries takes the place of a block of C cache
+// rows, each thread loads one entry and its mask value, and the rows of the block are passed around the simdgroup.
+// the rows are visited in the order of the cache, as in the dense form, so the two give the same results
+//
 // requires (enforced by the host): ne01 == 1, ne11 % 32 == 0, G divides ne02/ne12, a mask shared by the heads,
 //                                  no ALiBi bias, no K/V row lists
 #define FOR_ROWS(x) _Pragma("clang loop unroll(disable)") for (x)
@@ -1159,6 +1166,7 @@ kernel void kernel_flash_attn_ext_decg(
         device const char * mask,
         device const char * sinks,
         device       char * dst,
+        device const char * idx,
         threadgroup  half * shmem_f16 [[threadgroup(0)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort  tiisg[[thread_index_in_simdgroup]],
@@ -1167,7 +1175,7 @@ kernel void kernel_flash_attn_ext_decg(
 #define NSG (FC_flash_attn_ext_dec_nsg)
 
     constexpr short NW  = N_SIMDWIDTH;
-    constexpr short C   = NW;     // cache rows per block
+    constexpr short C   = NW;     // cache rows (or list entries) per block
 
     constexpr short DK4 = DK/4;
     constexpr short DV4 = DV/4;
@@ -1234,18 +1242,41 @@ kernel void kernel_flash_attn_ext_decg(
         // the mask (shared by the G query heads)
         device const half * pm = (device const half *) (mask + iq1*args.nb31 + (iq2%args.ne32)*args.nb32 + (iq3%args.ne33)*args.nb33);
 
+        // sparse: the list of the cache rows of this query row (shared by the G query heads, as the mask)
+        device const int * pidx = (device const int *) idx;
+        if (FC_flash_attn_ext_dec_has_sparse) {
+            pidx += ((int64_t) (iq3%args.ne33)*args.ne32 + (iq2%args.ne32))*args.ne31*args.n_kv_max_padded +
+                     (int64_t) (iq1%args.ne31)*args.n_kv_max_padded;
+        }
+
         const int nb11 = args.nb11;
         const int nb21 = args.nb21;
 
-        // loop over the KV cache, each simdgroup handles blocks of C rows
+        // loop over the KV cache (sparse: over the list), each simdgroup handles blocks of C rows
         for (int ic0 = iwg*NSG + sgitg; ; ic0 += NWG*NSG) {
             const int ic = ic0*C;
             if (ic >= args.ne11) {
                 break;
             }
 
-            // skip -INF mask
-            if (FC_flash_attn_ext_dec_has_mask) {
+            // sparse: the list entry of this thread and its mask value. the padding (-1) is at the end of the list,
+            // so the rows of the block are its first nrb entries
+            int   irt = 0;
+            float mrt = 0.0f;
+            short nrb = C;
+
+            if (FC_flash_attn_ext_dec_has_sparse) {
+                irt = pidx[ic + tiisg];
+                mrt = irt >= 0 ? (float) pm[irt] : -MAXHALF;
+
+                // skip -INF mask
+                if (simd_max(mrt) <= -MAXHALF) {
+                    continue;
+                }
+
+                nrb = simd_sum(irt >= 0 ? 1 : 0);
+            } else if (FC_flash_attn_ext_dec_has_mask) {
+                // skip -INF mask
                 if (simd_max((float) pm[ic + tiisg]) <= -MAXHALF) {
                     continue;
                 }
@@ -1255,9 +1286,25 @@ kernel void kernel_flash_attn_ext_decg(
             device const char * kb = k + ic*args.nb11;
             device const char * vb = v + ic*args.nb21;
 
-            FOR_ROWS (short cc = 0; cc < C; ++cc) {
+            FOR_ROWS (short cc = 0; cc < nrb; ++cc) {
+                device const char * kr;
+                device const char * vr;
+                float mrow;
+
+                if (FC_flash_attn_ext_dec_has_sparse) {
+                    const int ir = simd_shuffle(irt, (ushort) cc);
+
+                    kr   = k + (uint64_t) ir*args.nb11;
+                    vr   = v + (uint64_t) ir*args.nb21;
+                    mrow = simd_shuffle(mrt, (ushort) cc);
+                } else {
+                    kr   = kb + cc*nb11;
+                    vr   = vb + cc*nb21;
+                    mrow = FC_flash_attn_ext_dec_has_mask ? (float) pm[ic + cc] : 0.0f;
+                }
+
                 // Q*K^T
-                device const kd_t * pk = (device const kd_t *) (kb + cc*nb11);
+                device const kd_t * pk = (device const kd_t *) kr;
 
                 float mqk[4*G4];
                 FOR_UNROLL (short g = 0; g < 4*G4; ++g) {
@@ -1276,8 +1323,6 @@ kernel void kernel_flash_attn_ext_decg(
                         mqk[g] += dot(mkf, qr[g][ii]);
                     }
                 }
-
-                const float mrow = FC_flash_attn_ext_dec_has_mask ? (float) pm[ic + cc] : 0.0f;
 
                 // online softmax
                 float4 ms[G4];
@@ -1302,7 +1347,7 @@ kernel void kernel_flash_attn_ext_decg(
                 }
 
                 // O = diag(ms)*O + (Q*K^T)*V
-                device const vd_t * pv = (device const vd_t *) (vb + cc*nb21);
+                device const vd_t * pv = (device const vd_t *) vr;
 
                 FOR_UNROLL (short jj = 0; jj < NVT; ++jj) {
                     const short j = fa_decg_idx(jj, tiisg, NVT);
