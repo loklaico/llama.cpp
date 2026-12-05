@@ -387,6 +387,118 @@ kernel void kernel_flash_attn_ext_vec_idx(
     }
 }
 
+// the same lists as kernel_flash_attn_ext_vec_idx (ascending, the first n_kv_max entries, padded with -1), built with
+// coalesced reads: the threads of the threadgroup read consecutive runs of E mask entries together, each round of
+// nth*E entries is placed with prefix sums over the simdgroups and the threadgroup. kernel_flash_attn_ext_vec_idx gives
+// each thread a contiguous slice of the row to walk one entry at a time, which is bound by the memory latency: on
+// Apple10, one mask row of 256K entries took about 75 us per op, this kernel a few us
+//
+// FC_flash_attn_ext_sparse_idx_vec: the mask rows are 8-byte aligned and the entries are read 4 at a time
+constant bool FC_flash_attn_ext_sparse_idx_vec [[function_constant(FC_FLASH_ATTN_EXT_SPARSE_IDX + 0)]];
+
+kernel void kernel_flash_attn_ext_sparse_idx(
+        constant ggml_metal_kargs_flash_attn_ext_vec_idx & args,
+        device const half * mask,
+        device       int  * idx,
+        threadgroup  int  * shmem [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiitg[[thread_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    constexpr short NW = N_SIMDWIDTH;
+    constexpr short E  = 32; // mask entries per thread and round (one bit each)
+    constexpr short E4 = E/4;
+
+    const int i1 = tgpig[0];
+    const int i2 = tgpig[1];
+    const int i3 = tgpig[2];
+
+    device const half * pm = (device const half *) ((device const char *) mask + i1*args.nb31 + i2*args.nb32 + i3*args.nb33);
+    device       int  * pidx = idx + (((int64_t) i3*args.ne32 + i2)*args.ne31 + i1)*args.n_kv_max_padded;
+
+    const int n   = args.ne30;
+    const int nth = ntg.x;
+    const int nsg = nth/NW;
+
+    // entries placed so far (the same in all threads)
+    int base = 0;
+
+    // vec: the run of the next round is loaded before the entries of this round are placed, so that the reads of the
+    // rounds overlap (n is a multiple of 4 then, so a group of 4 entries is either all in the row or all out)
+    half4 h4[E4];
+    if (FC_flash_attn_ext_sparse_idx_vec) {
+        FOR_UNROLL (short e4 = 0; e4 < E4; ++e4) {
+            const int i = tiitg*E + 4*e4;
+            h4[e4] = i < n ? ((device const half4 *) (pm + i))[0] : half4(-INFINITY);
+        }
+    }
+
+    for (int r0 = 0, ir = 0; r0 < n; r0 += nth*E, ++ir) {
+        const int i0 = r0 + tiitg*E;
+
+        // the finite entries of the run of this thread, as bits
+        uint bits = 0;
+
+        if (FC_flash_attn_ext_sparse_idx_vec) {
+            FOR_UNROLL (short e4 = 0; e4 < E4; ++e4) {
+                const bool4 f = isfinite(h4[e4]);
+                bits |= (f[0] ? 1u : 0u) << (4*e4 + 0);
+                bits |= (f[1] ? 1u : 0u) << (4*e4 + 1);
+                bits |= (f[2] ? 1u : 0u) << (4*e4 + 2);
+                bits |= (f[3] ? 1u : 0u) << (4*e4 + 3);
+            }
+
+            FOR_UNROLL (short e4 = 0; e4 < E4; ++e4) {
+                const int i = i0 + nth*E + 4*e4;
+                h4[e4] = i < n ? ((device const half4 *) (pm + i))[0] : half4(-INFINITY);
+            }
+        } else {
+            FOR_UNROLL (short e = 0; e < E; ++e) {
+                if (i0 + e < n && isfinite(pm[i0 + e])) {
+                    bits |= 1u << e;
+                }
+            }
+        }
+
+        // the place of the first entry of this thread: the entries of the threads before it in the simdgroup, then
+        // the entries of the simdgroups before it (the totals of the simdgroups go through threadgroup memory, which
+        // alternates between two halves so that one barrier per round is enough)
+        const int cnt  = popcount(bits);
+        const int incl = simd_prefix_inclusive_sum(cnt);
+
+        threadgroup int * ssg = shmem + (ir & 1)*NW;
+        if (tiisg == NW - 1) {
+            ssg[sgitg] = incl;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const int s    = tiisg < nsg ? ssg[tiisg] : 0;
+        const int sinc = simd_prefix_inclusive_sum(s);
+        const int soff = simd_shuffle(sinc - s, sgitg);
+        const int tot  = simd_shuffle(sinc, NW - 1);
+
+        // write the finite positions in order; if the hint is violated, keep only the first n_kv_max entries
+        int j = base + soff + incl - cnt;
+        while (bits != 0) {
+            const int e = ctz(bits);
+            bits &= bits - 1;
+            if (j < args.n_kv_max) {
+                pidx[j] = i0 + e;
+            }
+            ++j;
+        }
+
+        base += tot;
+    }
+
+    // pad the tail of the list with -1
+    for (int i = min(base, args.n_kv_max) + tiitg; i < args.n_kv_max_padded; i += nth) {
+        pidx[i] = -1;
+    }
+}
+
 constant int32_t FC_flash_attn_ext_vec_reduce_DV  [[function_constant(FC_FLASH_ATTN_EXT_VEC_REDUCE + 0)]];
 constant int32_t FC_flash_attn_ext_vec_reduce_NWG [[function_constant(FC_FLASH_ATTN_EXT_VEC_REDUCE + 1)]];
 
