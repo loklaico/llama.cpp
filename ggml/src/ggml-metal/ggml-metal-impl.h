@@ -134,6 +134,7 @@
 #define FC_TOP_K_MASK                  2400
 #define FC_GROUP_NORM                  2500
 #define FC_FLASH_ATTN_EXT_DEC          2600
+#define FC_FLASH_ATTN_EXT_SPARSE_IDX   2700
 
 // op-specific constants
 #define OP_FLASH_ATTN_EXT_NQPSG 8
