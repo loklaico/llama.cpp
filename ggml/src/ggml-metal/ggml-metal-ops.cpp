@@ -4103,15 +4103,41 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             /*.n_kv_max_padded   =*/ n_kv_max_padded,
         };
 
-        auto pipeline0 = ggml_metal_library_get_pipeline_flash_attn_ext_vec_idx(lib, op);
+        // GGML_METAL_FA_SPARSE_IDX_OLD=1 builds the lists with kernel_flash_attn_ext_vec_idx (one thread walks each slice
+        // of the mask row): the same lists, slower with long masks
+        static const bool idx_old = getenv("GGML_METAL_FA_SPARSE_IDX_OLD") != nullptr;
+
+        if (idx_old) {
+            auto pipeline0 = ggml_metal_library_get_pipeline_flash_attn_ext_vec_idx(lib, op);
+
+            ggml_metal_encoder_set_pipeline(enc, pipeline0);
+            ggml_metal_encoder_set_bytes   (enc, &args0, sizeof(args0), 0);
+            ggml_metal_encoder_set_buffer  (enc, bid_src3, 1);
+            ggml_metal_encoder_set_buffer  (enc, bid_idx,  2);
+
+            int nth = std::min(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline0), 256);
+            nth = std::max(32, (nth/32)*32);
+
+            ggml_metal_encoder_dispatch_threadgroups(enc, ne31, ne32, ne33, nth, 1, 1);
+            return;
+        }
+
+        // the mask rows can be read 4 entries at a time when they are 8-byte aligned
+        const bool vec = bid_src3.offs % 8 == 0 && nb31 % 8 == 0 && nb32 % 8 == 0 && nb33 % 8 == 0;
+
+        auto pipeline0 = ggml_metal_library_get_pipeline_flash_attn_ext_sparse_idx(lib, op, vec);
 
         ggml_metal_encoder_set_pipeline(enc, pipeline0);
         ggml_metal_encoder_set_bytes   (enc, &args0, sizeof(args0), 0);
         ggml_metal_encoder_set_buffer  (enc, bid_src3, 1);
         ggml_metal_encoder_set_buffer  (enc, bid_idx,  2);
 
-        int nth = std::min(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline0), 256);
+        // one threadgroup per mask row, as many threads as possible: each round reads nth*32 entries of the row
+        int nth = std::min(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline0), 1024);
         nth = std::max(32, (nth/32)*32);
+
+        // the totals of the simdgroups, two rounds
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, 2*32*sizeof(int32_t), 0);
 
         ggml_metal_encoder_dispatch_threadgroups(enc, ne31, ne32, ne33, nth, 1, 1);
     };
