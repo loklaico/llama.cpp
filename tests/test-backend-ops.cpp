@@ -15360,6 +15360,33 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // single-token decode on the sparse path (n_kv_max hint) over a quantized KV: the query heads that share a K/V
+    // head read the rows of their list together (Qwen 4: 16 query heads on 2 K/V heads of size 256, 2051 rows picked)
+    // n_kv_max = 33 and 257: lists that do not fill their last block of 32 rows
+    for (int hs : { 128, 256, 512, }) {
+        for (int nr2 : { 2, 3, 4, 6, 8, }) {
+            for (ggml_type type_KV : { GGML_TYPE_Q8_0, GGML_TYPE_Q5_1, GGML_TYPE_Q5_0, GGML_TYPE_Q4_1, GGML_TYPE_Q4_0, }) {
+                for (int64_t n_kv_max : { 33, 257, 2051, }) {
+                    test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 2, {nr2, 1}, 4096, 1, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV, {0, 1, 2, 3}, true, false, n_kv_max));
+                }
+            }
+        }
+    }
+    for (ggml_type type_KV : { GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_1, GGML_TYPE_Q4_0, }) {
+        // with sinks, a logit softcap, permuted, two streams, the mask rows padded, one mask per head (vec kernel)
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 4096, 1, true, true,  0, 0,     GGML_PREC_F32, type_KV, type_KV, {0, 1, 2, 3}, true, false, 2051));
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 4096, 1, true, false, 0, 10.0f, GGML_PREC_F32, type_KV, type_KV, {0, 1, 2, 3}, true, false, 2051));
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 4096, 1, true, false, 0, 0,     GGML_PREC_F32, type_KV, type_KV, {0, 2, 1, 3}, true, false, 2051));
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 2}, 4096, 1, true, false, 0, 0,     GGML_PREC_F32, type_KV, type_KV, {0, 1, 2, 3}, true, false, 2051));
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 4096, 1, true, false, 0, 0,     GGML_PREC_F32, type_KV, type_KV, {0, 1, 2, 3}, true, false, 2051, 0, 1, true));
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 4096, 1, true, false, 0, 0,     GGML_PREC_F32, type_KV, type_KV, {0, 1, 2, 3}, true, false, 4096, 0, 2));
+        test_cases.emplace_back(new test_flash_attn_ext_large_logits(256, 256, 2, {8, 1}, 4096, 1, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV, {0, 1, 2, 3}, true, false, 2051));
+        // Qwen 4 at long caches
+        for (int64_t kv : { 32768, 131072, 262144, }) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV, {0, 1, 2, 3}, true, false, 2051));
+        }
+    }
+
     // KV-head counts that do not divide the device count
     for (int hs : { 128, 256, 512, }) {
         for (int nh : { 1, 2, 6, }) {
@@ -16551,6 +16578,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 8, {8, 1}, 7680, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0));
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 8, {8, 1}, 7680,   1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 8, {8, 1}, 7680, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+
+    // Qwen 4 sparse decode: 16 query heads on 2 K/V heads of size 256, 2051 rows picked, 4K to 256K cache rows
+    for (int64_t kv : {4096, 32768, 131072, 262144}) {
+        for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_1, GGML_TYPE_Q4_0}) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV, {0, 1, 2, 3}, true, false, 2051));
+        }
+    }
 
     // sparse decode at long context
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 49152, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,    0));
