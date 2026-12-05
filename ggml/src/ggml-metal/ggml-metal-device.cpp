@@ -2221,10 +2221,14 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_d
         bool    has_mask,
         bool    has_sinks,
         bool    has_scap,
+        bool    has_sparse,
         int32_t nsg,
         int32_t nwg,
         int32_t ng) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
+
+    // the sparse lists are read by the kernel with several query heads per threadgroup only
+    GGML_ASSERT(!has_sparse || ng > 1);
 
     char base[256];
     char name[256];
@@ -2248,11 +2252,12 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_d
                 ng);
     }
 
-    snprintf(name, 256, "%s_mask=%d_sink=%d_scap=%d_nsg=%d_nwg=%d",
+    snprintf(name, 256, "%s_mask=%d_sink=%d_scap=%d_sparse=%d_nsg=%d_nwg=%d",
             base,
             has_mask,
             has_sinks,
             has_scap,
+            has_sparse,
             nsg, nwg);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
@@ -2262,6 +2267,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_d
         ggml_metal_cv_set_bool(cv, has_mask,  FC_FLASH_ATTN_EXT_DEC + 0);
         ggml_metal_cv_set_bool(cv, has_sinks, FC_FLASH_ATTN_EXT_DEC + 1);
         ggml_metal_cv_set_bool(cv, has_scap,  FC_FLASH_ATTN_EXT_DEC + 2);
+        ggml_metal_cv_set_bool(cv, has_sparse, FC_FLASH_ATTN_EXT_DEC + 3);
 
         ggml_metal_cv_set_int32(cv, nsg, FC_FLASH_ATTN_EXT_DEC + 10);
         ggml_metal_cv_set_int32(cv, nwg, FC_FLASH_ATTN_EXT_DEC + 11);
