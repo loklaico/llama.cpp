@@ -14516,6 +14516,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // a transposed source, as the delta-net conv input in replay mode: [channels, window + ubatch] made time-first
+    test_cases.emplace_back(new test_cont(GGML_TYPE_F32, {8192, 515, 1, 1}));
+    test_cases.emplace_back(new test_cont(GGML_TYPE_F32, {8192, 4, 1, 1}));
+    test_cases.emplace_back(new test_cont(GGML_TYPE_F16, {1000, 33, 3, 2}));
+
     // source strides over 16 MB (24-bit DMA descriptor limit)
     test_cases.emplace_back(new test_cont(GGML_TYPE_F32, {512, 8193, 2, 1}, false, {2, 1, 0, 3}));
     test_cases.emplace_back(new test_cont(GGML_TYPE_F32, {256, 16385, 2, 1}, false, {0, 2, 1, 3}));
@@ -17588,6 +17593,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     }
     test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {64, 36, 2, 128}, 5, 2, 0));
     test_cases.emplace_back(new test_concat(GGML_TYPE_Q8_0, {512, 1, 2, 1024}, 5, 2, 0));
+
+    // CONT of a transposed delta-net conv input (replay mode, a 512-token ubatch after the 3-column window)
+    test_cases.emplace_back(new test_cont(GGML_TYPE_F32, {8192, 515, 1, 1}));
 
     // CONT of a 0<->2 permute at DeepSeek-V4 lightning-indexer shapes:
     // indexer_kq is [n_kv, n_tokens, n_head=64] and gets ggml_cont(ggml_permute(.., 2,1,0,3)).
