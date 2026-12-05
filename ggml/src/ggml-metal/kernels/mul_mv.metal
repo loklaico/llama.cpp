@@ -709,6 +709,7 @@ void kernel_mul_mv_ext_q4_f32_impl(
 //   2: dst = src0 * ((src1 - mu) * s)
 //   3: dst = (src0 * src1) * s + mu
 //   4: dst = (src0 * src1) / s + mu
+//   5: dst = ((src0 * src1) * s + mu) * g   (g: a gate with the layout of the result)
 // s and mu have the layout of the vectors, or (FC_mul_mv_aff_bc) a single vector shared by all of them. the operations
 // and the order of the summations are those of the separate SUB / MUL / DIV / MUL_MAT / ADD kernels, only the dispatches
 // in between are saved (they cost more than the arithmetic when a small matrix is applied to the heads of one token)
@@ -720,6 +721,7 @@ kernel void kernel_mul_mv_ext_f32_f32_aff(
         device       char * dst,
         device const char * aff_s,
         device const char * aff_mu,
+        device const char * aff_g,
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort  tiisg[[thread_index_in_simdgroup]],
         ushort  sgitg[[simdgroup_index_in_threadgroup]]) {
@@ -819,11 +821,14 @@ kernel void kernel_mul_mv_ext_f32_f32_aff(
 
                 float res = sumf[ir1];
 
-                if (FC_mul_mv_aff == 3) {
+                if (FC_mul_mv_aff == 3 || FC_mul_mv_aff == 5) {
                     // two rounded operations, as the separate MUL and ADD kernels: no fused multiply-add
 #pragma clang fp contract(off)
                     res = res*((device const float *) aff_s)[oa];
                     res = res + ((device const float *) aff_mu)[oa];
+                }
+                if (FC_mul_mv_aff == 5) {
+                    res = res*((device const float *) aff_g)[o];
                 }
                 if (FC_mul_mv_aff == 4) {
 #pragma clang fp contract(off)
