@@ -215,6 +215,7 @@ constant short FC_mul_mv_r2    [[function_constant(FC_MUL_MV + 3)]];
 constant short FC_mul_mv_r3    [[function_constant(FC_MUL_MV + 4)]];
 constant bool  FC_mul_mv_split [[function_constant(FC_MUL_MV + 5)]];
 constant short FC_mul_mv_aff   [[function_constant(FC_MUL_MV + 6)]];
+constant bool  FC_mul_mv_aff_bc [[function_constant(FC_MUL_MV + 7)]];
 
 template<typename block_q_type, short NR0, typename args_t>
 void mul_vec_q_n_f32_impl(
@@ -707,9 +708,10 @@ void kernel_mul_mv_ext_q4_f32_impl(
 //   1: dst = src0 * (src1 * s)
 //   2: dst = src0 * ((src1 - mu) * s)
 //   3: dst = (src0 * src1) * s + mu
-// s and mu have the layout of the vectors. the operations and the order of the summations are those of the separate
-// SUB / MUL / MUL_MAT / ADD kernels, only the dispatches in between are saved (they cost more than the arithmetic
-// when a small matrix is applied to the heads of one token)
+//   4: dst = (src0 * src1) / s + mu
+// s and mu have the layout of the vectors, or (FC_mul_mv_aff_bc) a single vector shared by all of them. the operations
+// and the order of the summations are those of the separate SUB / MUL / DIV / MUL_MAT / ADD kernels, only the dispatches
+// in between are saved (they cost more than the arithmetic when a small matrix is applied to the heads of one token)
 template<short r1ptg>
 kernel void kernel_mul_mv_ext_f32_f32_aff(
         constant ggml_metal_kargs_mul_mv_ext & args,
@@ -747,8 +749,10 @@ kernel void kernel_mul_mv_ext_f32_f32_aff(
         const bool ok = i11 + ir1 < args.ne11;
 
         y4[ir1] = ok ? (device const float4 *) (src1   + offset1 + ir1*args.nb11) + tx : (device const float4 *) src1;
-        s4[ir1] = ok ? (device const float4 *) (aff_s  + offset1 + ir1*args.nb11) + tx : (device const float4 *) aff_s;
-        m4[ir1] = ok ? (device const float4 *) (aff_mu + offset1 + ir1*args.nb11) + tx : (device const float4 *) aff_mu;
+        const uint64_t offs = FC_mul_mv_aff_bc ? 0 : offset1 + ir1*args.nb11;
+
+        s4[ir1] = ok ? (device const float4 *) (aff_s  + offs) + tx : (device const float4 *) aff_s;
+        m4[ir1] = ok ? (device const float4 *) (aff_mu + offs) + tx : (device const float4 *) aff_mu;
     }
 
     float sumf[r1ptg] = { [ 0 ... r1ptg - 1 ] = 0.0f };
@@ -810,15 +814,21 @@ kernel void kernel_mul_mv_ext_f32_f32_aff(
     if (tx == 0) {
         for (short ir1 = 0; ir1 < r1ptg && i11 + ir1 < args.ne11; ++ir1) {
             if (i01 < args.ne01) {
-                const uint64_t o = (uint64_t)(i11 + ir1)*args.ne0 + i01;
+                const uint64_t o  = (uint64_t)(i11 + ir1)*args.ne0 + i01;
+                const uint64_t oa = FC_mul_mv_aff_bc ? (uint64_t) i01 : o;
 
                 float res = sumf[ir1];
 
                 if (FC_mul_mv_aff == 3) {
                     // two rounded operations, as the separate MUL and ADD kernels: no fused multiply-add
 #pragma clang fp contract(off)
-                    res = res*((device const float *) aff_s)[o];
-                    res = res + ((device const float *) aff_mu)[o];
+                    res = res*((device const float *) aff_s)[oa];
+                    res = res + ((device const float *) aff_mu)[oa];
+                }
+                if (FC_mul_mv_aff == 4) {
+#pragma clang fp contract(off)
+                    res = res/((device const float *) aff_s)[oa];
+                    res = res + ((device const float *) aff_mu)[oa];
                 }
 
                 ((device float *) dst)[o] = res;
