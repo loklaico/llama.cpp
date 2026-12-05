@@ -876,7 +876,7 @@ static bool ggml_metal_fusion_check_mul_mat_affine(
         const ggml_tensor * mul = nodes[1];
         const ggml_tensor * add = nodes[2];
 
-        // MUL_MAT [-> RESHAPE] -> MUL -> ADD
+        // MUL_MAT [-> RESHAPE] -> MUL or DIV -> ADD
         const ggml_tensor * y = gf->nodes[raw_start + 1]->op == GGML_OP_RESHAPE ? gf->nodes[raw_start + 1] : mm;
         if ((y != mm && y->src[0] != mm) || mul->src[0] != y || add->src[0] != mul) {
             return false;
@@ -910,7 +910,7 @@ static bool ggml_metal_fusion_check_mul_mat_affine(
 
     const int64_t d = mm->src[0]->ne[0];
 
-    // the scale and the shift: one F32 value per element of the vectors of one token
+    // the scale and the shift: one F32 value per element of the vectors of one token, or a single vector for all
     auto param_ok = [&](const ggml_tensor * t) {
         return t == nullptr || (t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) &&
                                 t->ne[0] == d && t->ne[2] == 1 && t->ne[3] == 1);
@@ -930,9 +930,11 @@ static bool ggml_metal_fusion_check_mul_mat_affine(
         return true;
     }
 
-    // a single token: the vectors are exactly as many as the scales
-    return ggml_is_contiguous(x) && ggml_nelements(x) == d*s->ne[1] && ggml_nelements(mm) == d*s->ne[1] &&
-        mm->src[1]->ne[0] == d && mm->src[1]->ne[1] == s->ne[1] && ggml_is_contiguous(mm->src[1]);
+    // a single token: the vectors are exactly as many as the scales, or the scale and the shift are one vector for all
+    const int64_t n_vec = mm->src[1]->ne[1];
+
+    return ggml_is_contiguous(x) && (s->ne[1] == n_vec || s->ne[1] == 1) && ggml_nelements(x) == d*n_vec &&
+        ggml_nelements(mm) == d*n_vec && mm->src[1]->ne[0] == d && ggml_is_contiguous(mm->src[1]);
 }
 
 // ---- patterns ------------------------------------------------------------
@@ -992,6 +994,8 @@ static const std::vector<ggml_op> ops_mul_mul_mat       = { GGML_OP_MUL, GGML_OP
 static const std::vector<ggml_op> ops_mul_r_mul_mat     = { GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_MUL_MAT };
 static const std::vector<ggml_op> ops_mul_mat_mul_add   = { GGML_OP_MUL_MAT, GGML_OP_MUL, GGML_OP_ADD };
 static const std::vector<ggml_op> ops_mul_mat_r_mul_add = { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_MUL, GGML_OP_ADD };
+static const std::vector<ggml_op> ops_mul_mat_div_add   = { GGML_OP_MUL_MAT, GGML_OP_DIV, GGML_OP_ADD };
+static const std::vector<ggml_op> ops_mul_mat_r_div_add = { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_DIV, GGML_OP_ADD };
 
 static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_NORM_MUL,     ops_norm_mul,         {}, false, ggml_metal_fusion_check_norm },
@@ -1049,6 +1053,8 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_AFFINE_MUL_MAT, ops_mul_r_mul_mat,     {}, true, ggml_metal_fusion_check_mul_mat_affine },
     { GGML_METAL_FUSION_MUL_MAT_AFFINE, ops_mul_mat_mul_add,   {}, true, ggml_metal_fusion_check_mul_mat_affine },
     { GGML_METAL_FUSION_MUL_MAT_AFFINE, ops_mul_mat_r_mul_add, {}, true, ggml_metal_fusion_check_mul_mat_affine },
+    { GGML_METAL_FUSION_MUL_MAT_AFFINE, ops_mul_mat_div_add,   {}, true, ggml_metal_fusion_check_mul_mat_affine },
+    { GGML_METAL_FUSION_MUL_MAT_AFFINE, ops_mul_mat_r_div_add, {}, true, ggml_metal_fusion_check_mul_mat_affine },
 };
 
 // ---- alloc deps -----------------------------------------------------------
