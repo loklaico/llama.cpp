@@ -173,6 +173,14 @@ bool ggml_metal_op_mul_mat_may_use_mma(const struct ggml_tensor * op) {
 // vector (mat-vec kernel) and 6 to 16 (can go to the few-row MMA kernels) the fused product sums in another order and
 // the results differ by rounding. those counts are fused too: a learned cache transform with 16 query heads (Qwen 4)
 // and its selector's single key vector run their chains on them, and the dispatches cost more than the arithmetic
+// rows quantized to q4_1 by one simdgroup per block (kernel_set_rows_q4_1_sg): same blocks as one thread per block
+// GGML_METAL_SET_ROWS_SG_DISABLE=1 keeps one thread per block
+bool ggml_metal_set_rows_use_sg(const struct ggml_tensor * op) {
+    static const bool disabled = getenv("GGML_METAL_SET_ROWS_SG_DISABLE") != nullptr;
+
+    return !disabled && op->op == GGML_OP_SET_ROWS && op->type == GGML_TYPE_Q4_1 && op->src[0]->type == GGML_TYPE_F32;
+}
+
 bool ggml_metal_op_mul_mat_use_ext_affine(const struct ggml_tensor * op, int64_t n_vec) {
     const ggml_tensor * src0 = op->src[0];
     const ggml_tensor * src1 = op->src[1];
@@ -512,11 +520,15 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node
             case GGML_OP_CPY:
             case GGML_OP_CONT:
             case GGML_OP_REPEAT:
+            case GGML_OP_FILL:
+            case GGML_OP_CONCAT:
                 return true;
             default:
                 return ggml_op_is_empty(op);
         }
     };
+
+    static const bool scan_stop = getenv("GGML_METAL_GRAPH_OPTIMIZE_SCAN_STOP") != nullptr;
 
     const int n = nodes.size();
 
@@ -560,9 +572,15 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node
 
                 const auto & node1 = nodes[i1];
 
-                // disallow reordering of certain ops
+                // disallow reordering of certain ops: they keep their place, but the nodes after them may still be
+                // reordered past them when they do not touch the same memory (GGML_METAL_GRAPH_OPTIMIZE_SCAN_STOP=1:
+                // stop the search at the first such op, as before)
                 if (!h_safe(node1.op())) {
-                    break;
+                    if (scan_stop) {
+                        break;
+                    }
+                    h_add(mrs1, node1);
+                    continue;
                 }
 
                 const bool is_empty = node1.is_empty();
