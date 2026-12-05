@@ -3257,6 +3257,7 @@ enum mul_mat_affine_mode {
     MUL_MAT_AFFINE_OUT,            // (R x) * s + mu
     MUL_MAT_AFFINE_IN_TWICE,       // R ((x - mu) * s) + ((x - mu) * s): the scaled vectors are read twice, no fusion
     MUL_MAT_AFFINE_OUT_DIV,        // (R x) / s + mu
+    MUL_MAT_AFFINE_OUT_GATE,       // ((R x) * s + mu) * g, the gate flattened as an attention output is
 };
 
 static std::string var_to_str(mul_mat_affine_mode mode) {
@@ -3266,6 +3267,7 @@ static std::string var_to_str(mul_mat_affine_mode mode) {
         case MUL_MAT_AFFINE_OUT:            return "(Rx)*s+mu";
         case MUL_MAT_AFFINE_IN_TWICE:       return "R(y)+y";
         case MUL_MAT_AFFINE_OUT_DIV:        return "(Rx)/s+mu";
+        case MUL_MAT_AFFINE_OUT_GATE:       return "((Rx)*s+mu)*g";
     }
     return "unknown";
 }
@@ -3328,6 +3330,12 @@ struct test_mul_mat_affine : public test_case {
             case MUL_MAT_AFFINE_OUT_DIV:
                 out = ggml_add(ctx, ggml_div(ctx, as_3d(ggml_mul_mat(ctx, r, as_2d(x))), s), mu);
                 break;
+            case MUL_MAT_AFFINE_OUT_GATE:
+                {
+                    ggml_tensor * g = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d*n, n_tokens);
+                    ggml_tensor * y = ggml_add(ctx, ggml_mul(ctx, as_3d(ggml_mul_mat(ctx, r, as_2d(x))), s), mu);
+                    out = ggml_mul(ctx, reshape ? ggml_reshape_2d(ctx, y, d*n, n_tokens) : ggml_reshape_2d(ctx, y, d*n, n_tokens), g);
+                } break;
         }
         ggml_set_name(out, "out");
 
@@ -4676,7 +4684,7 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     // a small dense matrix times a few heads with a scale and a shift around it: the numbers of vectors that are
     // fused (1 to 32), that are not (33), several tokens (not fused unless the scale is shared), with and without the
     // reshapes that a model puts next to the mat-mul, and one scale and shift vector shared by all vectors
-    for (mul_mat_affine_mode mode : { MUL_MAT_AFFINE_SCALE_IN, MUL_MAT_AFFINE_SHIFT_SCALE_IN, MUL_MAT_AFFINE_OUT, MUL_MAT_AFFINE_IN_TWICE, MUL_MAT_AFFINE_OUT_DIV }) {
+    for (mul_mat_affine_mode mode : { MUL_MAT_AFFINE_SCALE_IN, MUL_MAT_AFFINE_SHIFT_SCALE_IN, MUL_MAT_AFFINE_OUT, MUL_MAT_AFFINE_IN_TWICE, MUL_MAT_AFFINE_OUT_DIV, MUL_MAT_AFFINE_OUT_GATE }) {
         for (bool reshape : { false, true }) {
             for (int64_t d : { 128, 256, 512 }) {
                 for (int64_t n : { 1, 2, 3, 4, 5, 6, 16, 17, 24, 32, 33 }) {

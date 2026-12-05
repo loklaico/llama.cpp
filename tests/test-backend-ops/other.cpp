@@ -4143,6 +4143,15 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     }
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F16, GGML_TYPE_F16, GGML_TYPE_I64, { 1, 8, 1, 3 }, { 1, 1 }, 2, false));
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F16, GGML_TYPE_F16, GGML_TYPE_I32, { 1, 8, 1, 3 }, { 1, 1 }, 2, false));
+    // a cache row of one decoded token, quantized (Qwen 4: a 512-value K or V row, a 256-value selector row), and a
+    // batch of rows into a long cache
+    for (ggml_type type_idx : { GGML_TYPE_I64, GGML_TYPE_I32 }) {
+        for (int64_t ne0 : { 256, 512 }) {
+            test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_Q4_1, type_idx, { ne0, 4096, 1, 1 }, { 1, 1 }, 1,   false));
+            test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_Q4_1, type_idx, { ne0, 4096, 1, 1 }, { 1, 1 }, 512, false));
+            test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_Q4_1, type_idx, { ne0, 4096, 1, 2 }, { 1, 1 }, 2,   true));
+        }
+    }
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F16, GGML_TYPE_F16, GGML_TYPE_I64, { 1, 8, 1, 3 }, { 1, 1 }, 2, true));
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F16, GGML_TYPE_F16, GGML_TYPE_I32, { 1, 8, 1, 3 }, { 1, 1 }, 2, true));
     // BF16 source: one case per type covers batch dims, broadcast indices and gaps between rows
