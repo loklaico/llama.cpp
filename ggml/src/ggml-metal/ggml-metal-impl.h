@@ -537,6 +537,14 @@ typedef struct {
     int32_t  nrows;
 } ggml_metal_kargs_flash_attn_ext_vec_reduce;
 
+// SCALE followed by SILU of the leading part (kernel_scale_silu_f32_4)
+typedef struct {
+    int32_t n4;      // float4 of the scaled tensor
+    int32_t n4_silu; // float4 that also go through SILU
+    float   scale;
+    float   bias;
+} ggml_metal_kargs_scale_silu;
+
 // a small dense F32 matrix (d x d) times a few vectors, scaled (and shifted), stored as q4_1 rows by index, with
 // nzero blocks of zeros after the d results (kernel_mul_mv_aff_set_rows_q4_1)
 typedef struct {
@@ -1443,6 +1451,16 @@ typedef struct {
     uint64_t nb_d1;
     uint64_t nb_d2;
 } ggml_metal_kargs_dsv4_hc_post;
+
+// DSV4_HC_POST without comb with its inputs computed in the kernel (kernel_dsv4_hc_post_fused_f32): the block output
+// x (+ y), the stream weights p_scale*sigmoid(inj) + p_bias
+typedef struct {
+    ggml_metal_kargs_dsv4_hc_post post;
+    uint64_t nb_y0;
+    uint64_t nb_y1;
+    float    p_scale;
+    float    p_bias;
+} ggml_metal_kargs_dsv4_hc_post_fused;
 
 typedef struct {
     int32_t  ne00;

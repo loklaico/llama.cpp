@@ -9583,6 +9583,80 @@ struct test_mul_mat_affine : public test_case {
     }
 };
 
+// scale, then SILU of the leading part, the trailing part read later (Qwen 4's hyper-connection: the hc_down rows go
+// through SILU, the hc_inject rows through a sigmoid); Metal runs scale and SILU as one kernel
+struct test_scale_silu : public test_case {
+    const int64_t n;
+    const int64_t n_silu;
+    const float   scale;
+
+    test_scale_silu(int64_t n, int64_t n_silu, float scale) : n(n), n_silu(n_silu), scale(scale) {}
+
+    std::string vars() override {
+        return VARS_TO_STR3(n, n_silu, scale);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "SCALE_SILU";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
+        ggml_tensor * sc = ggml_scale(ctx, x, scale);
+        ggml_tensor * si = ggml_silu(ctx, ggml_view_1d(ctx, sc, n_silu, 0));
+        ggml_tensor * tl = ggml_sigmoid(ctx, ggml_view_1d(ctx, sc, n - n_silu, n_silu*sizeof(float)));
+        ggml_tensor * out = ggml_concat(ctx, si, tl, 0);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t, -8.0f, 8.0f);
+        }
+    }
+};
+
+// a hyper-connection post as Qwen 4 builds it: the block output (the MoE output plus the gated shared expert, or one
+// tensor), the stream weights 2*sigmoid of the injected rows read from a wider tensor; Metal runs it as one kernel
+struct test_hc_post_fused : public test_case {
+    const int64_t n_embd;
+    const int64_t n_tokens;
+    const bool    has_add;
+
+    test_hc_post_fused(int64_t n_embd, int64_t n_tokens, bool has_add) : n_embd(n_embd), n_tokens(n_tokens), has_add(has_add) {}
+
+    std::string vars() override {
+        return VARS_TO_STR3(n_embd, n_tokens, has_add);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "HC_POST_FUSED";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_tensor * x   = a;
+        if (has_add) {
+            ggml_tensor * c = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+            x = ggml_add(ctx, a, c);
+        }
+        ggml_tensor * res = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, 4, n_tokens);
+        ggml_tensor * lo  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 260, n_tokens);
+        ggml_tensor * inj = ggml_view_2d(ctx, lo, 4, n_tokens, lo->nb[1], 256*sizeof(float));
+        ggml_tensor * w   = ggml_scale(ctx, ggml_sigmoid(ctx, inj), 2.0f);
+        ggml_tensor * out = ggml_dsv4_hc_post(ctx, x, res, w, nullptr);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // a learned cache transform writing to or reading from a q4_1 cache, as Qwen 4 does it for one token:
 //   key:    set_rows(cache, concat(R ((x - mu) * s), 0), idx)   the selector key | a zeroed pooled slot of each token
 //   pooled: set_rows(view(cache, pooled slot), R (x * s), idx)   the selector's pooled key
@@ -14281,6 +14355,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat_affine(1024, 4, 1, mode, reshape));
             // one scale and shift vector for all (Qwen 4's selector: 1 key or 4 query heads of 128, 4 pooled rows)
             if (mode == MUL_MAT_AFFINE_SCALE_IN && !reshape) {
+                test_cases.emplace_back(new test_scale_silu(260, 256, 0.25f));
+                test_cases.emplace_back(new test_scale_silu(1028, 1024, 0.25f));
+                test_cases.emplace_back(new test_scale_silu(8, 4, -1.5f));
+                for (bool add : { true, false }) {
+                    test_cases.emplace_back(new test_hc_post_fused(2048, 1, add));
+                    test_cases.emplace_back(new test_hc_post_fused(2048, 3, add));
+                    test_cases.emplace_back(new test_hc_post_fused(100, 2, add));
+                }
                 for (q4_1_xform_mode m : { Q4_1_XFORM_KEY, Q4_1_XFORM_POOLED, Q4_1_XFORM_READ, Q4_1_XFORM_HEADS }) {
                     for (int64_t n : { 1, 4, 7 }) {
                         test_cases.emplace_back(new test_q4_1_cache_xform(128, n, 64, m, true));
