@@ -4113,3 +4113,196 @@ template [[host_name("kernel_mul_mv_id_iq2_s_f32")]]   kernel kernel_mul_mv_id_t
 template [[host_name("kernel_mul_mv_id_iq4_nl_f32")]]  kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq4_nl_f32_impl <N_R0_IQ4_NL>>>;
 template [[host_name("kernel_mul_mv_id_iq4_xs_f32")]]  kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq4_xs_f32_impl <N_R0_IQ4_XS>>>;
 template [[host_name("kernel_mul_mv_id_tq2_0_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_tq2_0_f32_impl  <N_R0_TQ2_0>>>;
+
+// Qwen 4's hc_gate mat-vec with DSV4_HC_PRE (gated) in its epilogue (GGML_METAL_FUSION_MUL_MAT_HC_PRE): a threadgroup
+// computes the 4 rows of one column i0 of the [n_embd, 4] gate (rows i0, i0 + n_embd, ...), each row as the plain mat-vec
+// kernel computes it (the same lanes and simdgroups over the row, the same cross-simdgroup sum), writes them, and its
+// first lane forms the pre value of i0 as kernel_dsv4_hc_pre_gated_f32 does
+template<short NR0>
+static inline void helper_mv_reduce_hc_pre(
+        constant ggml_metal_kargs_mul_mv_hc_pre & args,
+        thread float * sumf,
+        int i0,
+        int it,
+        device       char * dst,
+        device const char * xn,
+        device       char * dpre,
+        ushort tiisg,
+        ushort sgitg,
+        threadgroup char * shmem) {
+    constexpr short NW = N_SIMDWIDTH;
+
+    threadgroup float * shmem_f32[NR0];
+
+    for (short row = 0; row < NR0; ++row) {
+        shmem_f32[row] = (threadgroup float *) shmem + NW*row;
+
+        if (sgitg == 0) {
+            shmem_f32[row][tiisg] = 0.0f;
+        }
+
+        sumf[row] = simd_sum(sumf[row]);
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (short row = 0; row < NR0; ++row) {
+        if (tiisg == 0) {
+            shmem_f32[row][sgitg] = sumf[row];
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float tot[NR0];
+    for (short row = 0; row < NR0; ++row) {
+        tot[row] = simd_sum(shmem_f32[row][tiisg]);
+    }
+
+    if (tiisg == 0 && sgitg == 0) {
+        device float * dst_f32 = (device float *) dst + (uint64_t) it*args.mv.ne0;
+        for (short row = 0; row < NR0; ++row) {
+            dst_f32[row*args.pre.n_embd + i0] = tot[row];
+        }
+
+        device const char * xb = xn + i0*args.pre.nb_x0 + it*args.pre.nb_x2;
+        float result = 0.0f;
+        FOR_UNROLL (short ih = 0; ih < NR0; ++ih) {
+            const float g  = 1.0f/(1.0f + exp(-tot[ih]));
+            const float xv = *(device const float *) (xb + ih*args.pre.nb_x1);
+            result = fma(xv, g, result);
+        }
+
+        *(device float *) (dpre + i0*args.pre.nb_d0 + it*args.pre.nb_d1) = args.pre.scale*result;
+    }
+}
+
+// kernel_mul_mv_q8_0_f32_impl's loop for the 4 rows of column i0
+kernel void kernel_mul_mv_q8_0_f32_hc_pre(
+        constant ggml_metal_kargs_mul_mv_hc_pre & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        device const char * xn,
+        device       char * dpre,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    const short NSG = FC_mul_mv_nsg;
+
+    constexpr short NW  = N_SIMDWIDTH;
+    constexpr short NQ  = 8;
+    constexpr short NR0 = 4;
+
+    const int nb = args.mv.ne00/QK8_0;
+
+    const int i0 = tgpig.x;
+    const int it = tgpig.y;
+
+    device const float * y = (device const float *) (src1 + (uint64_t) it*args.mv.nb11);
+
+    device const block_q8_0 * ax[NR0];
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        ax[row] = (device const block_q8_0 *) (src0 + (uint64_t) (row*args.pre.n_embd + i0)*args.mv.nb01);
+    }
+
+    float sumf[NR0] = { 0.f };
+
+    const short ix = tiisg/(NW/NQ);
+    const short il = tiisg%(NW/NQ);
+
+    const int ib0 = sgitg*NQ + ix;
+
+    float yl[NQ];
+
+    device const float * yb = y + ib0*QK8_0 + il*NQ;
+
+    for (int ib = ib0; ib < nb; ib += NSG*NQ) {
+        for (short i = 0; i < NQ; ++i) {
+            yl[i] = yb[i];
+        }
+
+        for (short row = 0; row < NR0; row++) {
+            device const int8_t * qs = ax[row][ib].qs + il*NQ;
+
+            float sumq = 0.f;
+            FOR_UNROLL (short i = 0; i < NQ; ++i) {
+                sumq += qs[i] * yl[i];
+            }
+
+            sumf[row] += sumq*ax[row][ib].d;
+        }
+
+        yb += NSG*NQ*QK8_0;
+    }
+
+    helper_mv_reduce_hc_pre<NR0>(args, sumf, i0, it, dst, xn, dpre, tiisg, sgitg, shmem);
+}
+
+#if defined(GGML_METAL_HAS_BF16)
+// kernel_mul_mv_t_t_4_impl<bfloat, float>'s loop for the 4 rows of column i0 (rows of whole blocks of 32)
+kernel void kernel_mul_mv_bf16_f32_4_hc_pre(
+        constant ggml_metal_kargs_mul_mv_hc_pre & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        device const char * xn,
+        device       char * dpre,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    const short NSG = FC_mul_mv_nsg;
+
+    constexpr short NW  = N_SIMDWIDTH;
+    constexpr short NB  = 32;
+    constexpr short NF  = 16;
+    constexpr short NF4 = NF/4;
+    constexpr short NR0 = 4;
+
+    const int nb = args.mv.ne00/NB;
+
+    const int i0 = tgpig.x;
+    const int it = tgpig.y;
+
+    device const float4 * y4 = (device const float4 *) (src1 + (uint64_t) it*args.mv.nb11);
+
+    device const bfloat4 * ax4[NR0];
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        ax4[row] = (device const bfloat4 *) (src0 + (uint64_t) (row*args.pre.n_embd + i0)*args.mv.nb01);
+    }
+
+    float sumf[NR0] = { 0.f };
+
+    const short ix = tiisg/(NW/NF);
+    const short il = tiisg%(NW/NF);
+
+    const int ib0 = sgitg*NF + ix;
+
+    float4 yl4[NF4];
+
+    device const float4 * yb4 = y4 + (ib0*NB + il*NF)/4;
+
+    for (int ib = ib0; ib < nb; ib += NSG*NF) {
+        for (short i = 0; i < NF4; ++i) {
+            yl4[i] = yb4[i];
+        }
+
+        for (short row = 0; row < NR0; row++) {
+            device const bfloat4 * xb4 = ax4[row] + (ib*NB + il*NF)/4;
+
+            float sumq = 0.f;
+            FOR_UNROLL (short i = 0; i < NF4; ++i) {
+                sumq += dot(float4(xb4[i]), float4(yl4[i]));
+            }
+
+            sumf[row] += sumq;
+        }
+
+        yb4 += NSG*NF*NW/4;
+    }
+
+    helper_mv_reduce_hc_pre<NR0>(args, sumf, i0, it, dst, xn, dpre, tiisg, sgitg, shmem);
+}
+#endif
