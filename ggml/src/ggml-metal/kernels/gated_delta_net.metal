@@ -4,6 +4,29 @@ constant short FC_gated_delta_net_ne20 [[function_constant(FC_GATED_DELTA_NET + 
 constant short FC_gated_delta_net_ne30 [[function_constant(FC_GATED_DELTA_NET + 1)]];
 constant short FC_gated_delta_net_K    [[function_constant(FC_GATED_DELTA_NET + 2)]];
 constant bool  FC_gated_delta_net_rep  [[function_constant(FC_GATED_DELTA_NET + 3)]];
+// the gate and beta from their raw rows (GGML_METAL_FUSION_GDN_GB): g = softplus(alpha + dt)*A, b = sigmoid(beta), as
+// the separate ADD, SOFTPLUS, MUL and SIGMOID kernels compute them (G == 1); g, b point at the alpha and beta rows
+constant bool  FC_gated_delta_net_gb   [[function_constant(FC_GATED_DELTA_NET + 4)]];
+
+// ggml_metal_log1p of unary.metal (the SOFTPLUS kernel's), the same operations
+template <typename T>
+inline T ggml_metal_gdn_log1p(T x) {
+    const T y = x / (T(2.0f) + x);
+    const T y2 = y * y;
+    T p = T(1.0f / 13.0f);
+    p = p * y2 + T(1.0f / 11.0f);
+    p = p * y2 + T(1.0f / 9.0f);
+    p = p * y2 + T(1.0f / 7.0f);
+    p = p * y2 + T(1.0f / 5.0f);
+    p = p * y2 + T(1.0f / 3.0f);
+    p = p * y2 + T(1.0f);
+    const T s = T(2.0f) * y * p;
+    const T l = precise::log(T(1.0f) + x);
+    const auto in_series = (x >= T(-0.5f)) & (x <= T(1.0f));
+    const auto tiny = fabs(x) < T(2.5e-38f);
+    const T r = select(l, s, in_series);
+    return select(r, x, tiny);
+}
 
 #if 1
 template<short NSG>
@@ -21,6 +44,8 @@ kernel void kernel_gated_delta_net_impl(
         device const char * pv,
         device const char * pgb,
         device const char * n_rep,
+        device const char * gb_dt,
+        device const char * gb_a,
         uint3 tgpig[[threadgroup_position_in_grid]],
         uint3 tpitg[[thread_position_in_threadgroup]],
         uint3   ntg[[threads_per_threadgroup]])  {
@@ -136,8 +161,22 @@ kernel void kernel_gated_delta_net_impl(
     for (short t = 0; t < args.ne22; t++) {
         float s_k = 0.0f;
 
+        float g_val;
+        float b_val;
+        if (FC_gated_delta_net_gb) {
+            const float a_raw = *(device const float *) (g + i23*args.gb_nb_sa + t*args.gb_nb_ta + i21*sizeof(float));
+            const float b_raw = *(device const float *) (b + i23*args.gb_nb_sb + t*args.gb_nb_tb + i21*sizeof(float));
+            const float x     = a_raw + ((device const float *) gb_dt)[i21];
+            const float sp    = select(ggml_metal_gdn_log1p(precise::exp(x)), x, x > 20.0f);
+            g_val = sp*((device const float *) gb_a)[i21];
+            b_val = 1 / (1 + exp(-b_raw));
+        } else {
+            g_val = g_ptr[0];
+            b_val = b_ptr[0];
+        }
+
         if (G == 1) {
-            const float g_exp = exp(g_ptr[0]);
+            const float g_exp = exp(g_val);
 
             FOR_UNROLL (short j = 0; j < NSG; j++) {
                 const short is = tx*NSG + j;
@@ -157,7 +196,7 @@ kernel void kernel_gated_delta_net_impl(
 
         s_k = simd_sum(s_k);
 
-        const float d = (v_ptr[i20] - s_k)*b_ptr[0];
+        const float d = (v_ptr[i20] - s_k)*b_val;
 
         float y = 0.0f;
 
