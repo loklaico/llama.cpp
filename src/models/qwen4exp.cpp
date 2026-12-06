@@ -766,6 +766,17 @@ public:
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
         mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
                               ubatch, new_pool_pos);
+
+        // a ubatch that completes no pool (3 of 4 written tokens) re-pools only padding, whose pooled slots are never
+        // read: the re-pool nodes are left out of the computation, without changing the graph (which stays reusable)
+        const bool active = mctx->get_n_kpool_new_real() > 0;
+        for (ggml_tensor * t : repool_nodes) {
+            if (active) {
+                t->flags |=  GGML_TENSOR_FLAG_COMPUTE;
+            } else {
+                t->flags &= ~GGML_TENSOR_FLAG_COMPUTE;
+            }
+        }
     }
 
     bool can_reuse(const llm_graph_params & params) override {
@@ -798,6 +809,10 @@ public:
     ggml_tensor * new_pool_flat = nullptr; // I32 [kpool*n_new]    view of new_pool_idxs, shared by the QSA layers
     ggml_tensor * new_pool_rep  = nullptr; // I64 [n_new]          cell to write each new pooled key into
     ggml_tensor * new_pool_pos  = nullptr; // I32 [4*n_new]        M-RoPE position of each new block's first member
+
+    // the nodes of every QSA layer's re-pool (gather, inverse transform, mean, norm, RoPE, transform, scatter), switched
+    // on and off per ubatch in set_input; empty where the backends must not see it (see qwen4exp_repool_skip_ok)
+    std::vector<ggml_tensor *> repool_nodes;
 
     const llama_memory_hybrid_idx_context * mctx;
     const uint32_t kpool;
@@ -853,6 +868,22 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
 // 16 or 8 bits it is computed exactly as without the transform.
 static bool qwen4exp_idx_lrot(const llama_layer & layer, const llama_cparams & cparams) {
     return layer.idx_k_lrot != nullptr && (cparams.type_k == GGML_TYPE_Q4_0 || cparams.type_k == GGML_TYPE_Q4_1);
+}
+
+// whether a layer's re-pool may be switched off per ubatch through the compute flag: Metal and CPU skip a node without
+// it at no cost; on CUDA a changed flag re-captures the CUDA graph (and repeated changes turn CUDA graphs off), so the
+// re-pool always runs there. LLAMA_QWEN4_REPOOL_SKIP=0/1 overrides
+static bool qwen4exp_repool_skip_ok(const llama_model & model, int il) {
+    static const char * env = getenv("LLAMA_QWEN4_REPOOL_SKIP");
+    if (env) {
+        return atoi(env) != 0;
+    }
+    ggml_backend_dev_t dev = model.dev_layer(il);
+    if (dev == nullptr) {
+        return false;
+    }
+    const char * name = ggml_backend_dev_name(dev);
+    return ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU || (name && strncmp(name, "MTL", 3) == 0);
 }
 
 // QSA attends to the top blocks of compress_ratio cells plus the incomplete tail, like the glm5-next k-pool indexer
@@ -916,7 +947,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
 
     // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
     // the older pools come from the rows earlier ubatches wrote
-    ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
+    {
+        const int n0 = ggml_graph_n_nodes(gf);
+        ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
+        if (qwen4exp_repool_skip_ok(model, il)) {
+            for (int i = n0; i < ggml_graph_n_nodes(gf); ++i) {
+                ggml_tensor * t = ggml_graph_node(gf, i);
+                if (t->flags & GGML_TENSOR_FLAG_COMPUTE) {
+                    inp_kpool->repool_nodes.push_back(t);
+                }
+            }
+        }
+    }
     ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
     cb(pooled, "indexer_k", il);
