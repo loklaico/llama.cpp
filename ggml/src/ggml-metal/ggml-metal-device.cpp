@@ -1529,6 +1529,13 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             {
                 nsg = N_SG_Q4_K;
                 nr0 = N_R0_Q4_K;
+
+                // rows of 2 blocks: the two halves of a simdgroup take their own rows (kernel_mul_mv_q4_K_f32_impl_h2)
+                static const bool h2_off = getenv("GGML_METAL_Q4K_H2_DISABLE") != nullptr;
+                if (ne00 == 2*256 && !h2_off) { // 2*QK_K
+                    nr0 = 2*N_R0_Q4_K;
+                    split = true;
+                }
             } break;
         case GGML_TYPE_Q5_K:
             {

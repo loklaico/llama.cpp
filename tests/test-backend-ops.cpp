@@ -14489,6 +14489,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             // one scale and shift vector for all (Qwen 4's selector: 1 key or 4 query heads of 128, 4 pooled rows)
             if (mode == MUL_MAT_AFFINE_SCALE_IN && !reshape) {
                 test_cases.emplace_back(new test_scale_silu(260, 256, 0.25f));
+                for (int64_t nt : { 1, 3 }) {
+                    // q4_K rows of 2 blocks (the MoE down projection): the split mat-vec
+                    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 32, 8, false, 2048, nt, 512));
+                    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 16, 4, false, 76, nt, 512));
+                }
                 for (ggml_type t : { GGML_TYPE_BF16, GGML_TYPE_Q8_0 }) {
                     test_cases.emplace_back(new test_mul_mat_scale_silu(t, 8192, 260, 256));
                     test_cases.emplace_back(new test_mul_mat_scale_silu(t, 1024, 36, 32));
