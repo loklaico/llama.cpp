@@ -892,6 +892,27 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_ext_aff(g
     return res;
 }
 
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_aff_set_rows_q4_1(ggml_metal_library_t lib, bool idx64, int aff) {
+    char base[256];
+    char name[256];
+
+    snprintf(base, 256, "kernel_mul_mv_aff_set_rows_q4_1_%s", idx64 ? "i64" : "i32");
+    snprintf(name, 256, "%s_aff=%d", base, aff);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+
+        ggml_metal_cv_set_int16(cv, aff, FC_MUL_MV + 6);
+
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+
+        ggml_metal_cv_free(cv);
+    }
+
+    return res;
+}
+
 // threadgroups needed to fill the GPU
 // TODO: dedup
 static constexpr int64_t GGML_METAL_MIN_THREADGROUPS = 128;
