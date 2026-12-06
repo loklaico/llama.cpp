@@ -10149,6 +10149,42 @@ struct test_mul_mat_affine : public test_case {
     }
 };
 
+// a mat-vec, then scale and SILU of the leading part (Qwen 4's hc_down rows); Metal runs it as the mat-vec with an epilogue
+struct test_mul_mat_scale_silu : public test_case {
+    const ggml_type type;
+    const int64_t   k;
+    const int64_t   n;
+    const int64_t   n_silu;
+
+    test_mul_mat_scale_silu(ggml_type type, int64_t k, int64_t n, int64_t n_silu) : type(type), k(k), n(n), n_silu(n_silu) {}
+
+    std::string vars() override {
+        return VARS_TO_STR4(type, k, n, n_silu);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_SCALE_SILU";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * w  = ggml_new_tensor_2d(ctx, type, k, n);
+        ggml_tensor * x  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k);
+        ggml_tensor * sc = ggml_scale(ctx, ggml_mul_mat(ctx, w, x), 0.25f);
+        ggml_tensor * si = ggml_silu(ctx, ggml_view_1d(ctx, sc, n_silu, 0));
+        ggml_tensor * tl = ggml_sigmoid(ctx, ggml_view_1d(ctx, sc, n - n_silu, n_silu*sizeof(float)));
+        ggml_tensor * out = ggml_concat(ctx, si, tl, 0);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // scale, then SILU of the leading part, the trailing part read later (Qwen 4's hyper-connection: the hc_down rows go
 // through SILU, the hc_inject rows through a sigmoid); Metal runs scale and SILU as one kernel
 struct test_scale_silu : public test_case {
@@ -15129,6 +15165,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             // one scale and shift vector for all (Qwen 4's selector: 1 key or 4 query heads of 128, 4 pooled rows)
             if (mode == MUL_MAT_AFFINE_SCALE_IN && !reshape) {
                 test_cases.emplace_back(new test_scale_silu(260, 256, 0.25f));
+                for (ggml_type t : { GGML_TYPE_BF16, GGML_TYPE_Q8_0 }) {
+                    test_cases.emplace_back(new test_mul_mat_scale_silu(t, 8192, 260, 256));
+                    test_cases.emplace_back(new test_mul_mat_scale_silu(t, 1024, 36, 32));
+                }
                 test_cases.emplace_back(new test_scale_silu(1028, 1024, 0.25f));
                 test_cases.emplace_back(new test_scale_silu(8, 4, -1.5f));
                 test_cases.emplace_back(new test_gated_delta_net_gb(32, 128, 1));
