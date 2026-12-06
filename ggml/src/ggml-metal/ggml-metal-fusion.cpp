@@ -1214,6 +1214,75 @@ static bool ggml_metal_fusion_check_hc_post(
     return true;
 }
 
+// RMS_NORM -> MUL (weights) -> VIEW(s) of the gate -> SIGMOID -> MUL: a norm gated by the sigmoid of another tensor
+// (Qwen 4's delta-net output, build_norm_gated), the gate read in place by the norm kernel (F == 4)
+static bool ggml_metal_fusion_check_norm_mul_sig(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(mode);
+
+    static const bool disabled = getenv("GGML_METAL_FUSION_HC_DISABLE") != nullptr;
+    if (disabled) {
+        return false;
+    }
+
+    const std::vector<ggml_op> & ops_all = fusion->ops_all;
+
+    const int n_ops     = (int) fusion->ops.size();
+    const int raw_start = node_idxs[idx];
+    const int raw_end   = node_idxs[idx + n_ops - 1];
+    const int raw_count = raw_end - raw_start + 1;
+
+    if (raw_count != (int) ops_all.size()) {
+        return false;
+    }
+
+    int raw_idxs[GGML_METAL_FUSION_MAX];
+    for (int i = 0; i < raw_count; ++i) {
+        raw_idxs[i] = raw_start + i;
+        if (gf->nodes[raw_start + i]->op != ops_all[i]) {
+            return false;
+        }
+    }
+
+    int outputs[GGML_METAL_FUSION_MAX];
+    int n_out = 0;
+    outputs[n_out++] = raw_end;
+    for (int i = 0; i < raw_count - 1; ++i) {
+        if (gf->nodes[raw_start + i]->op == GGML_OP_VIEW) {
+            outputs[n_out++] = raw_start + i;
+        }
+    }
+    if (!ggml_can_fuse_subgraph_ext(gf, raw_idxs, raw_count, ops_all.data(), outputs, n_out)) {
+        return false;
+    }
+
+    const ggml_tensor * nm = nodes[0];
+    const ggml_tensor * m1 = nodes[1];
+    const ggml_tensor * sg = nodes[2];
+    const ggml_tensor * m2 = nodes[3];
+
+    if (nm->op != GGML_OP_RMS_NORM || m1->src[0] != nm || ggml_get_unary_op(sg) != GGML_UNARY_OP_SIGMOID ||
+        !((m2->src[0] == m1 && m2->src[1] == sg) || (m2->src[0] == sg && m2->src[1] == m1))) {
+        return false;
+    }
+
+    const ggml_tensor * w = m1->src[1];
+    const ggml_tensor * z = sg->src[0];
+
+    // the separate kernels: the norm (rows contiguous), MUL by w and by the gate as rows of the same shape
+    return nm->type == GGML_TYPE_F32 && m1->type == GGML_TYPE_F32 && sg->type == GGML_TYPE_F32 && m2->type == GGML_TYPE_F32 &&
+        w->type == GGML_TYPE_F32 && z->type == GGML_TYPE_F32 && ggml_is_contiguous_rows(nm->src[0]) &&
+        ggml_are_same_shape(nm, m1) && ggml_are_same_shape(nm, m2) && ggml_are_same_shape(nm, z) &&
+        w->ne[0] == nm->ne[0] && w->nb[0] == sizeof(float) && z->nb[0] == sizeof(float) &&
+        (nm->ne[0] % 4 != 0 || (z->nb[1] % 16 == 0 && z->nb[2] % 16 == 0 && z->nb[3] % 16 == 0 && (z->view_offs % 16) == 0)) &&
+        ggml_is_contiguous(m2);
+}
+
 // ---- patterns ------------------------------------------------------------
 
 static const std::vector<ggml_op> ops_norm_mul         = { GGML_OP_NORM, GGML_OP_MUL };
@@ -1221,6 +1290,8 @@ static const std::vector<ggml_op> ops_norm_mul_add     = { GGML_OP_NORM, GGML_OP
 static const std::vector<ggml_op> ops_norm_scale       = { GGML_OP_NORM, GGML_OP_SCALE };
 static const std::vector<ggml_op> ops_rms_norm_mul     = { GGML_OP_RMS_NORM, GGML_OP_MUL };
 static const std::vector<ggml_op> ops_rms_norm_mul_add = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD };
+static const std::vector<ggml_op> ops_rms_norm_mul_vv_sig_mul = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_UNARY, GGML_OP_MUL };
+static const std::vector<ggml_op> ops_rms_norm_mul_v_sig_mul  = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_VIEW, GGML_OP_UNARY, GGML_OP_MUL };
 static const std::vector<ggml_op> ops_rms_norm_scale   = { GGML_OP_RMS_NORM, GGML_OP_SCALE };
 
 static const std::vector<ggml_op> ops_add_2 = { GGML_OP_ADD, GGML_OP_ADD };
@@ -1291,6 +1362,8 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_NORM_SCALE,   ops_norm_scale,       {}, false, ggml_metal_fusion_check_norm },
     { GGML_METAL_FUSION_NORM_MUL,     ops_rms_norm_mul,     {}, false, ggml_metal_fusion_check_norm },
     { GGML_METAL_FUSION_NORM_MUL_ADD, ops_rms_norm_mul_add, {}, false, ggml_metal_fusion_check_norm },
+    { GGML_METAL_FUSION_NORM_MUL_SIG, ops_rms_norm_mul_vv_sig_mul, {}, true, ggml_metal_fusion_check_norm_mul_sig },
+    { GGML_METAL_FUSION_NORM_MUL_SIG, ops_rms_norm_mul_v_sig_mul,  {}, true, ggml_metal_fusion_check_norm_mul_sig },
     { GGML_METAL_FUSION_NORM_SCALE,   ops_rms_norm_scale,   {}, false, ggml_metal_fusion_check_norm },
 
     { GGML_METAL_FUSION_ADD_CHAIN, ops_add_2, {}, false, ggml_metal_fusion_check_add_chain },
