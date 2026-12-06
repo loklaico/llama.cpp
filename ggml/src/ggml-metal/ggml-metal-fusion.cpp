@@ -1076,6 +1076,42 @@ static bool ggml_metal_fusion_check_mul_mat_q4_1_store(
 // SCALE -> VIEW (the leading part of the result) -> SILU: the scaled tensor and the SILU of its leading part from one
 // kernel; the scaled tensor stays an output (Qwen 4's hyper-connections: the hc_down rows go through SILU, the
 // hc_inject rows at the end are read later). Both results as the separate kernels compute them, float4 at a time
+// the SCALE -> VIEW -> SILU part at raw node r_sc, optionally with the MUL_MAT that produces the SCALE's input at r_sc - 1
+static bool ggml_metal_fusion_scale_silu_ok(const ggml_cgraph * gf, int r_sc, bool with_mm) {
+    const int r0    = with_mm ? r_sc - 1 : r_sc;
+    const int count = r_sc + 3 - r0;
+
+    if (r0 < 0 || r_sc + 2 >= gf->n_nodes) {
+        return false;
+    }
+
+    static const ggml_op expect[4] = { GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY };
+    const ggml_op * ops = with_mm ? expect : expect + 1;
+
+    int raw_idxs[4];
+    for (int i = 0; i < count; ++i) {
+        raw_idxs[i] = r0 + i;
+        if (gf->nodes[r0 + i]->op != ops[i]) {
+            return false;
+        }
+    }
+
+    // the scaled tensor is read after the group too
+    const int outputs[2] = { r_sc, r_sc + 2 };
+    if (!ggml_can_fuse_subgraph_ext(gf, raw_idxs, count, ops, outputs, 2)) {
+        return false;
+    }
+
+    const ggml_tensor * sc = gf->nodes[r_sc];
+    const ggml_tensor * v  = gf->nodes[r_sc + 1];
+    const ggml_tensor * si = gf->nodes[r_sc + 2];
+
+    return ggml_get_unary_op(si) == GGML_UNARY_OP_SILU && si->src[0] == v && v->src[0] == sc && v->view_offs == 0 &&
+        sc->type == GGML_TYPE_F32 && sc->src[0]->type == GGML_TYPE_F32 && si->type == GGML_TYPE_F32 &&
+        ggml_is_contiguous(sc->src[0]) && ggml_is_contiguous(sc) && ggml_is_contiguous(v) && ggml_is_contiguous(si) &&
+        ggml_nelements(sc) % 4 == 0 && ggml_nelements(si) % 4 == 0 && ggml_nelements(si) <= ggml_nelements(sc);
+}
+
 static bool ggml_metal_fusion_check_scale_silu(
         const ggml_metal_fusion       * fusion,
         const ggml_tensor * const     * nodes,
@@ -1083,6 +1119,8 @@ static bool ggml_metal_fusion_check_scale_silu(
         const int                     * node_idxs,
               int                       idx,
               ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(fusion);
+    GGML_UNUSED(nodes);
     GGML_UNUSED(mode);
 
     // GGML_METAL_FUSION_HC_DISABLE=1: keep the hyper-connection ops (SCALE + SILU, the post) as separate kernels
@@ -1091,38 +1129,7 @@ static bool ggml_metal_fusion_check_scale_silu(
         return false;
     }
 
-    const std::vector<ggml_op> & ops_all = fusion->ops_all;
-
-    const int raw_start = node_idxs[idx];
-    const int raw_end   = node_idxs[idx + (int) fusion->ops.size() - 1];
-    const int raw_count = raw_end - raw_start + 1;
-
-    if (raw_count != (int) ops_all.size()) {
-        return false;
-    }
-
-    int raw_idxs[GGML_METAL_FUSION_MAX];
-    for (int i = 0; i < raw_count; ++i) {
-        raw_idxs[i] = raw_start + i;
-        if (gf->nodes[raw_start + i]->op != ops_all[i]) {
-            return false;
-        }
-    }
-
-    // the scaled tensor is read after the group too
-    const int outputs[2] = { raw_start, raw_end };
-    if (!ggml_can_fuse_subgraph_ext(gf, raw_idxs, raw_count, ops_all.data(), outputs, 2)) {
-        return false;
-    }
-
-    const ggml_tensor * sc = nodes[0];
-    const ggml_tensor * si = nodes[1];
-    const ggml_tensor * v  = gf->nodes[raw_start + 1];
-
-    return ggml_get_unary_op(si) == GGML_UNARY_OP_SILU && si->src[0] == v && v->src[0] == sc && v->view_offs == 0 &&
-        sc->type == GGML_TYPE_F32 && sc->src[0]->type == GGML_TYPE_F32 && si->type == GGML_TYPE_F32 &&
-        ggml_is_contiguous(sc->src[0]) && ggml_is_contiguous(sc) && ggml_is_contiguous(v) && ggml_is_contiguous(si) &&
-        ggml_nelements(sc) % 4 == 0 && ggml_nelements(si) % 4 == 0 && ggml_nelements(si) <= ggml_nelements(sc);
+    return ggml_metal_fusion_scale_silu_ok(gf, node_idxs[idx], false);
 }
 
 // [ADD (the block output as a sum of two) -> VIEW ->] SIGMOID -> SCALE (the stream weights) -> DSV4_HC_POST without
@@ -1372,6 +1379,45 @@ static bool ggml_metal_fusion_check_gdn_gb(
     return true;
 }
 
+// MUL_MAT (a matrix of bf16 or q8_0 rows times one F32 vector) -> SCALE -> VIEW (leading part) -> SILU: the mat-vec kernel
+// writes the scaled result and the SILU of its leading rows (Qwen 4's hc_down rows), as SCALE_SILU computes them
+static bool ggml_metal_fusion_check_mul_mat_scale_silu(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    static const bool disabled = getenv("GGML_METAL_FUSION_HC_DISABLE") != nullptr;
+    if (disabled) {
+        return false;
+    }
+
+    const ggml_tensor * mm = nodes[0];
+    const ggml_tensor * sc = nodes[1];
+
+    // the product: the plain mat-vec kernels with an epilogue (kernel_mul_mv_bf16_f32_4, kernel_mul_mv_q8_0_f32)
+    const ggml_tensor * a = mm->src[0];
+    const ggml_tensor * b = mm->src[1];
+    if (mm->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32 || (a->type != GGML_TYPE_BF16 && a->type != GGML_TYPE_Q8_0) ||
+        b->ne[1] != 1 || b->ne[2] != 1 || b->ne[3] != 1 || a->ne[2] != 1 || a->ne[3] != 1 || a->ne[0] % 128 != 0 ||
+        ggml_get_src_scale(mm, 0) != nullptr || ggml_get_op_params_i32(mm, 1) == GGML_HINT_SRC0_IS_HADAMARD ||
+        !ggml_is_contiguous(b) || sc->src[0] != mm || !ggml_is_contiguous(mm)) {
+        return false;
+    }
+
+    // the routing the mul_mat encoder takes for it: no FWHT, MMA or mat-mat kernel, no affine fusion
+    if (ggml_metal_op_mul_mat_use_mma(mm)) {
+        return false;
+    }
+
+    GGML_UNUSED(fusion);
+    GGML_UNUSED(mode);
+
+    // the SCALE -> VIEW -> SILU part as GGML_METAL_FUSION_SCALE_SILU, the MUL_MAT right before it
+    return ggml_metal_fusion_scale_silu_ok(gf, node_idxs[idx + 1], true) && node_idxs[idx] == node_idxs[idx + 1] - 1;
+}
+
 // ---- patterns ------------------------------------------------------------
 
 static const std::vector<ggml_op> ops_norm_mul         = { GGML_OP_NORM, GGML_OP_MUL };
@@ -1435,6 +1481,7 @@ static const std::vector<ggml_op> ops_mul_mat_mul_add   = { GGML_OP_MUL_MAT, GGM
 static const std::vector<ggml_op> ops_mul_mat_r_mul_add = { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_MUL, GGML_OP_ADD };
 static const std::vector<ggml_op> ops_mul_mat_div_add   = { GGML_OP_MUL_MAT, GGML_OP_DIV, GGML_OP_ADD };
 static const std::vector<ggml_op> ops_scale_v_unary     = { GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY };
+static const std::vector<ggml_op> ops_mul_mat_scale_v_unary = { GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY };
 static const std::vector<ggml_op> ops_add_v_sig_scale_hc_post = { GGML_OP_ADD, GGML_OP_VIEW, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
 static const std::vector<ggml_op> ops_sig_scale_hc_post       = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
 
@@ -1509,6 +1556,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_MUL_MAT_AFFINE, ops_mul_mat_r_mul_add, {}, true, ggml_metal_fusion_check_mul_mat_affine },
     { GGML_METAL_FUSION_MUL_MAT_AFFINE, ops_mul_mat_div_add,   {}, true, ggml_metal_fusion_check_mul_mat_affine },
     { GGML_METAL_FUSION_SCALE_SILU,     ops_scale_v_unary,     {}, true, ggml_metal_fusion_check_scale_silu },
+    { GGML_METAL_FUSION_MUL_MAT_SCALE_SILU, ops_mul_mat_scale_v_unary, {}, true, ggml_metal_fusion_check_mul_mat_scale_silu },
     { GGML_METAL_FUSION_HC_POST,        ops_add_v_sig_scale_hc_post, {}, true, ggml_metal_fusion_check_hc_post },
     { GGML_METAL_FUSION_HC_POST,        ops_sig_scale_hc_post,       {}, true, ggml_metal_fusion_check_hc_post },
     { GGML_METAL_FUSION_AFFINE_MUL_MAT_SET_ROWS, ops_sub_mul_mul_mat_zero_set_rows, {}, true, ggml_metal_fusion_check_mul_mat_q4_1_store },

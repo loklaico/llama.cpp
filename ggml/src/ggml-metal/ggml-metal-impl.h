@@ -595,6 +595,10 @@ typedef struct {
     int32_t  nr0;
     int16_t  r2;
     int16_t  r3;
+    // FC_mul_mv_epi: the results become epi_scale*x + epi_bias, the first epi_n2 also go through SILU into dst2
+    float    epi_scale;
+    float    epi_bias;
+    int32_t  epi_n2;
 } ggml_metal_kargs_mul_mv;
 
 typedef struct {
