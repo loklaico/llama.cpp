@@ -502,7 +502,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_soft_max(ggml_me
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexer(
         ggml_metal_library_t lib,
-        const ggml_tensor * op) {
+        const ggml_tensor * op,
+        ggml_type           type_k,
+        bool                rows) {
     GGML_ASSERT(op->op == GGML_OP_LIGHTNING_INDEXER);
 
     char base[256];
@@ -510,14 +512,15 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexe
 
     const int16_t nh = op->src[0]->ne[1];
 
-    snprintf(base, 256, "kernel_lightning_indexer_%s", ggml_type_name(op->src[1]->type));
-    snprintf(name, 256, "%s_nh=%d", base, nh);
+    snprintf(base, 256, "kernel_lightning_indexer_%s", ggml_type_name(type_k));
+    snprintf(name, 256, "%s_nh=%d_rows=%d", base, nh, rows);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
         ggml_metal_cv_t cv = ggml_metal_cv_init();
 
-        ggml_metal_cv_set_int16(cv, nh, FC_LIGHTNING_INDEXER + 0);
+        ggml_metal_cv_set_int16(cv, nh,   FC_LIGHTNING_INDEXER + 0);
+        ggml_metal_cv_set_bool (cv, rows, FC_LIGHTNING_INDEXER + 1);
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 
