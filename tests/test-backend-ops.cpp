@@ -6326,6 +6326,73 @@ struct test_gated_delta_net : public test_case {
     }
 };
 
+// GGML_OP_GATED_DELTA_NET with its gate and beta from one projection, as Qwen 4 builds them: beta = sigmoid(rows),
+// gate = softplus(rows + dt) * A; Metal computes the gate and beta in the delta-net kernel
+struct test_gated_delta_net_gb : public test_case {
+    const int64_t head_count;
+    const int64_t head_size;
+    const int64_t n_seq_tokens;
+
+    std::string vars() override {
+        return VARS_TO_STR3(head_count, head_size, n_seq_tokens);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "GATED_DELTA_NET_GB";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    test_gated_delta_net_gb(int64_t head_count, int64_t head_size, int64_t n_seq_tokens)
+        : head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t H = head_count;
+        const int64_t D = head_size;
+        const int64_t T = n_seq_tokens;
+
+        ggml_tensor * q  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, H, T, 1);
+        ggml_tensor * k  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, H, T, 1);
+        ggml_tensor * v  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, H, T, 1);
+        ggml_tensor * ba = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2*H, T);
+        ggml_tensor * dt = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+        ggml_tensor * A  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+        ggml_tensor * s  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, D*D*H);
+        ggml_set_name(v,  "v");
+        ggml_set_name(ba, "ba");
+        ggml_set_name(A,  "A");
+        ggml_set_name(s,  "state");
+
+        ggml_tensor * beta  = ggml_view_4d(ctx, ba, 1, H, T, 1, ggml_element_size(ba), ba->nb[1], ba->nb[1]*T, 0);
+        ggml_tensor * alpha = ggml_view_3d(ctx, ba, H, T, 1, ba->nb[1], ba->nb[1]*T, ggml_row_size(ba->type, H));
+
+        ggml_tensor * g = ggml_mul(ctx, ggml_softplus(ctx, ggml_add(ctx, alpha, dt)), A);
+        g = ggml_reshape_4d(ctx, g, 1, H, T, 1);
+        ggml_tensor * b = ggml_sigmoid(ctx, beta);
+        ggml_tensor * state = ggml_reshape_4d(ctx, s, D, D, H, 1);
+
+        ggml_tensor * out = ggml_gated_delta_net_ext(ctx, q, k, v, g, b, state, nullptr, nullptr, nullptr, nullptr, false);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op)) { continue; }
+            if (strcmp(t->name, "A") == 0) {
+                init_tensor_uniform(t, -1.0f, -0.1f);
+            } else if (strcmp(t->name, "ba") == 0) {
+                init_tensor_uniform(t, -3.0f, 25.0f); // across softplus's x > 20 switch
+            } else if (strcmp(t->name, "v") == 0) {
+                init_tensor_uniform(t, -0.3f, 5.0f);
+            } else {
+                init_tensor_uniform(t, -0.5f, 0.5f);
+            }
+        }
+    }
+};
+
 // GGML_OP_GATED_DELTA_NET with a replay of pending tokens (ggml_gated_delta_net_replay)
 struct test_gated_delta_net_replay : public test_case {
     const int64_t head_count; // k heads
@@ -15064,6 +15131,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 test_cases.emplace_back(new test_scale_silu(260, 256, 0.25f));
                 test_cases.emplace_back(new test_scale_silu(1028, 1024, 0.25f));
                 test_cases.emplace_back(new test_scale_silu(8, 4, -1.5f));
+                test_cases.emplace_back(new test_gated_delta_net_gb(32, 128, 1));
+                test_cases.emplace_back(new test_gated_delta_net_gb(32, 128, 3));
+                test_cases.emplace_back(new test_gated_delta_net_gb(4, 64, 2));
                 test_cases.emplace_back(new test_norm_mul_sig(128, 32, 1));
                 test_cases.emplace_back(new test_norm_mul_sig(128, 32, 3));
                 test_cases.emplace_back(new test_norm_mul_sig(130, 4, 2));
