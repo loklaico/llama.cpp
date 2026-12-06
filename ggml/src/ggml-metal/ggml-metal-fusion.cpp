@@ -944,6 +944,135 @@ static bool ggml_metal_fusion_check_mul_mat_affine(
         ggml_nelements(mm) == d*n_vec && mm->src[1]->ne[0] == d && ggml_is_contiguous(mm->src[1]);
 }
 
+// [SUB ->] MUL -> MUL_MAT [-> FILL(0) -> CONCAT -> RESHAPE -> VIEW] [-> VIEW] -> SET_ROWS into q4_1 rows: a small
+// square F32 matrix times a few scaled (and shifted) vectors, quantized and stored as cache rows, each followed by a
+// block-aligned run of zeros or not: a learned cache transform's store (Qwen 4's selector: the key | zero pooled slot
+// of a token, and the pooled key into its slot). Not taken for Qwen 4's K and V heads, nor for the selector's read-back
+// (GET_ROWS -> MUL_MAT -> DIV -> ADD): fused kernels for those were slower than the separate ones on Apple10 (M5 Max)
+static bool ggml_metal_fusion_check_mul_mat_q4_1_store(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(mode);
+
+    // GGML_METAL_FUSION_CACHE_IO_DISABLE=1: keep these steps as separate kernels
+    static const bool disabled = getenv("GGML_METAL_FUSION_CACHE_IO_DISABLE") != nullptr;
+    if (disabled) {
+        return false;
+    }
+
+    const std::vector<ggml_op> & ops_all = fusion->ops_all;
+
+    const int n_ops     = (int) fusion->ops.size();
+    const int raw_start = node_idxs[idx];
+    const int raw_end   = node_idxs[idx + n_ops - 1];
+    const int raw_count = raw_end - raw_start + 1;
+
+    if (raw_count != (int) ops_all.size() || raw_count > GGML_METAL_FUSION_MAX) {
+        return false;
+    }
+
+    int raw_idxs[GGML_METAL_FUSION_MAX];
+    for (int i = 0; i < raw_count; ++i) {
+        raw_idxs[i] = raw_start + i;
+        if (gf->nodes[raw_start + i]->op != ops_all[i]) {
+            return false;
+        }
+    }
+
+    // the VIEW nodes count as outputs: one of them may be the destination of SET_ROWS, a view of the cache, which the
+    // generic check would refuse (it lets views of constant tensors only); the data flow is checked below
+    int outputs[GGML_METAL_FUSION_MAX];
+    int n_out = 0;
+    outputs[n_out++] = raw_end;
+    for (int i = 0; i < raw_count - 1; ++i) {
+        if (gf->nodes[raw_start + i]->op == GGML_OP_VIEW) {
+            outputs[n_out++] = raw_start + i;
+        }
+    }
+    if (!ggml_can_fuse_subgraph_ext(gf, raw_idxs, raw_count, ops_all.data(), outputs, n_out)) {
+        return false;
+    }
+
+    const bool has_sub = nodes[0]->op == GGML_OP_SUB;
+
+    const ggml_tensor * sb = has_sub ? nodes[0] : nullptr;
+    const ggml_tensor * ml = nodes[has_sub ? 1 : 0];
+    const ggml_tensor * mm = nodes[has_sub ? 2 : 1];
+    const ggml_tensor * sr = nodes[n_ops - 1];
+
+    // the matrix: square F32, a multiple of 128 up to 512, without batch dimensions
+    const ggml_tensor * r = mm->src[0];
+    if (mm->op != GGML_OP_MUL_MAT || mm->type != GGML_TYPE_F32 || r->type != GGML_TYPE_F32 || r->ne[0] != r->ne[1] ||
+        r->ne[0] % 128 != 0 || r->ne[0] > 512 || r->ne[2] != 1 || r->ne[3] != 1 || !ggml_is_contiguous(r) ||
+        ggml_get_op_params_i32(mm, 1) == GGML_HINT_SRC0_IS_HADAMARD || mm->src[1] != ml || (sb && ml->src[0] != sb) ||
+        sr->op != GGML_OP_SET_ROWS) {
+        return false;
+    }
+
+    const ggml_tensor * x = sb ? sb->src[0] : ml->src[0];
+
+    const int64_t d     = r->ne[0];
+    const int64_t n_vec = mm->src[1]->ne[1];
+
+    // a scale or shift broadcast over x as the kernel reads it: vector i of x takes vector i % (number of vectors)
+    const auto bcast_ok = [&](const ggml_tensor * t) {
+        if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || t->ne[0] != d || t->ne[3] != 1) {
+            return false;
+        }
+        const int64_t ns = t->ne[1]*t->ne[2];
+        return ns == 1 || (t->ne[2] == 1 && t->ne[1] == x->ne[1]) || (t->ne[1] == x->ne[1] && t->ne[2] == x->ne[2]);
+    };
+
+    if (x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || x->ne[0] != d || x->ne[3] != 1 || ggml_nelements(x) != d*n_vec ||
+        n_vec < 1 || n_vec > 32 || !bcast_ok(ml->src[1]) || !ggml_are_same_shape(ml, x) || ml->type != GGML_TYPE_F32 ||
+        (sb && (!bcast_ok(sb->src[1]) || !ggml_are_same_shape(sb->src[1], ml->src[1]) || sb->type != GGML_TYPE_F32 ||
+                !ggml_are_same_shape(sb, x)))) {
+        return false;
+    }
+
+    // a chain of contiguous views and reshapes from t down to src, without an offset (the same data, read as it lies)
+    const auto same_data = [](const ggml_tensor * t, const ggml_tensor * src) {
+        while (t != src) {
+            if (!ggml_op_is_empty(t->op) || t->src[0] == nullptr || !ggml_is_contiguous(t) || t->view_offs != 0) {
+                return false;
+            }
+            t = t->src[0];
+        }
+        return true;
+    };
+
+    // the rows that are stored: the d results of a vector, followed by nz zeros
+    int64_t nz = 0;
+
+    if (n_ops == (sb ? 6 : 5)) {
+        // ... -> FILL(0) -> CONCAT -> RESHAPE -> VIEW -> SET_ROWS
+        const ggml_tensor * fl = nodes[n_ops - 3];
+        const ggml_tensor * cc = nodes[n_ops - 2];
+
+        float fv;
+        memcpy(&fv, fl->op_params, sizeof(float));
+
+        if (fl->op != GGML_OP_FILL || fv != 0.0f || cc->op != GGML_OP_CONCAT || cc->src[0] != mm || cc->src[1] != fl ||
+            ggml_get_op_params_i32(cc, 0) != 0 || fl->ne[1] != n_vec || !ggml_is_contiguous(cc) || !same_data(sr->src[0], cc)) {
+            return false;
+        }
+
+        nz = fl->ne[0];
+    } else if (sr->src[0] != mm) {
+        return false;
+    }
+
+    const ggml_tensor * ix = sr->src[1];
+
+    return sr->type == GGML_TYPE_Q4_1 && sr->ne[0] == d + nz && nz % 32 == 0 && sr->src[0]->ne[0] == d + nz &&
+        ggml_nelements(sr->src[0]) == (d + nz)*n_vec && sr->ne[2] == 1 && sr->ne[3] == 1 &&
+        (ix->type == GGML_TYPE_I64 || ix->type == GGML_TYPE_I32) && ggml_is_contiguous(ix) && ggml_nelements(ix) == n_vec;
+}
+
 // ---- patterns ------------------------------------------------------------
 
 static const std::vector<ggml_op> ops_norm_mul         = { GGML_OP_NORM, GGML_OP_MUL };
@@ -1002,6 +1131,10 @@ static const std::vector<ggml_op> ops_mul_r_mul_mat     = { GGML_OP_MUL, GGML_OP
 static const std::vector<ggml_op> ops_mul_mat_mul_add   = { GGML_OP_MUL_MAT, GGML_OP_MUL, GGML_OP_ADD };
 static const std::vector<ggml_op> ops_mul_mat_r_mul_add = { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_MUL, GGML_OP_ADD };
 static const std::vector<ggml_op> ops_mul_mat_div_add   = { GGML_OP_MUL_MAT, GGML_OP_DIV, GGML_OP_ADD };
+
+static const std::vector<ggml_op> ops_sub_mul_mul_mat_zero_set_rows = { GGML_OP_SUB, GGML_OP_MUL, GGML_OP_MUL_MAT, GGML_OP_FILL, GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_VIEW, GGML_OP_SET_ROWS };
+static const std::vector<ggml_op> ops_mul_mul_mat_v_set_rows        = { GGML_OP_MUL, GGML_OP_MUL_MAT, GGML_OP_VIEW, GGML_OP_SET_ROWS };
+static const std::vector<ggml_op> ops_mul_mul_mat_set_rows          = { GGML_OP_MUL, GGML_OP_MUL_MAT, GGML_OP_SET_ROWS };
 static const std::vector<ggml_op> ops_mul_mat_mul_add_mul     = { GGML_OP_MUL_MAT, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_MUL };
 static const std::vector<ggml_op> ops_mul_mat_mul_add_r_mul   = { GGML_OP_MUL_MAT, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_RESHAPE, GGML_OP_MUL };
 static const std::vector<ggml_op> ops_mul_mat_r_mul_add_mul   = { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_MUL };
@@ -1065,6 +1198,9 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_MUL_MAT_AFFINE, ops_mul_mat_mul_add,   {}, true, ggml_metal_fusion_check_mul_mat_affine },
     { GGML_METAL_FUSION_MUL_MAT_AFFINE, ops_mul_mat_r_mul_add, {}, true, ggml_metal_fusion_check_mul_mat_affine },
     { GGML_METAL_FUSION_MUL_MAT_AFFINE, ops_mul_mat_div_add,   {}, true, ggml_metal_fusion_check_mul_mat_affine },
+    { GGML_METAL_FUSION_AFFINE_MUL_MAT_SET_ROWS, ops_sub_mul_mul_mat_zero_set_rows, {}, true, ggml_metal_fusion_check_mul_mat_q4_1_store },
+    { GGML_METAL_FUSION_AFFINE_MUL_MAT_SET_ROWS, ops_mul_mul_mat_v_set_rows,        {}, true, ggml_metal_fusion_check_mul_mat_q4_1_store },
+    { GGML_METAL_FUSION_AFFINE_MUL_MAT_SET_ROWS, ops_mul_mul_mat_set_rows,          {}, true, ggml_metal_fusion_check_mul_mat_q4_1_store },
     { GGML_METAL_FUSION_MUL_MAT_AFFINE, ops_mul_mat_mul_add_mul,     {}, true, ggml_metal_fusion_check_mul_mat_affine },
     { GGML_METAL_FUSION_MUL_MAT_AFFINE, ops_mul_mat_mul_add_r_mul,   {}, true, ggml_metal_fusion_check_mul_mat_affine },
     { GGML_METAL_FUSION_MUL_MAT_AFFINE, ops_mul_mat_r_mul_add_mul,   {}, true, ggml_metal_fusion_check_mul_mat_affine },

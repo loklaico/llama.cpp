@@ -376,6 +376,46 @@ bool ggml_mem_ranges_check(ggml_mem_ranges_t mrs, const ggml_tensor * tensor) {
     return ggml_mem_ranges_check_dst(mrs, tensor);
 }
 
+// a source of a fused group is internal when it is a node of the group or a view of one (compared by base tensor)
+static bool ggml_mem_ranges_group_has(const ggml_tensor * const * nodes, int n, const ggml_tensor * t) {
+    const ggml_tensor * tb = t->view_src ? t->view_src : t;
+    for (int j = 0; j < n; ++j) {
+        const ggml_tensor * nb = nodes[j]->view_src ? nodes[j]->view_src : nodes[j];
+        if (tb == nb) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ggml_mem_ranges_add_group(ggml_mem_ranges_t mrs, const ggml_tensor * const * nodes, int n) {
+    for (int j = 0; j < n; ++j) {
+        for (int i = 0; i < GGML_MAX_SRC; i++) {
+            const ggml_tensor * src = nodes[j]->src[i];
+            if (src && !ggml_mem_ranges_group_has(nodes, n, src)) {
+                ggml_mem_ranges_add_src(mrs, src);
+            }
+        }
+    }
+
+    return ggml_mem_ranges_add_dst(mrs, nodes[n - 1]);
+}
+
+bool ggml_mem_ranges_check_group(ggml_mem_ranges_t mrs, const ggml_tensor * const * nodes, int n) {
+    for (int j = 0; j < n; ++j) {
+        for (int i = 0; i < GGML_MAX_SRC; i++) {
+            const ggml_tensor * src = nodes[j]->src[i];
+            if (src && !ggml_mem_ranges_group_has(nodes, n, src)) {
+                if (!ggml_mem_ranges_check_src(mrs, src)) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    return ggml_mem_ranges_check_dst(mrs, nodes[n - 1]);
+}
+
 struct node_info {
     ggml_tensor * node;
 

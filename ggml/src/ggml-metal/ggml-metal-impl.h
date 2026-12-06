@@ -537,6 +537,19 @@ typedef struct {
     int32_t  nrows;
 } ggml_metal_kargs_flash_attn_ext_vec_reduce;
 
+// a small dense F32 matrix (d x d) times a few vectors, scaled (and shifted), stored as q4_1 rows by index, with
+// nzero blocks of zeros after the d results (kernel_mul_mv_aff_set_rows_q4_1)
+typedef struct {
+    int32_t  d;
+    uint64_t nb01;   // matrix row stride
+    int32_t  n_vec;
+    uint64_t nbx1;   // vector stride
+    int32_t  ns1;    // scale and shift vectors: vector i takes number i % ns1
+    int32_t  nzero;  // blocks of zeros after the d results
+    uint64_t nbd1;   // destination row stride
+} ggml_metal_kargs_mul_mv_aff_set_rows;
+
+
 typedef struct {
     int32_t  ne00;
     int32_t  ne02;

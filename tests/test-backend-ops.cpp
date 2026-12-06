@@ -9583,6 +9583,135 @@ struct test_mul_mat_affine : public test_case {
     }
 };
 
+// a learned cache transform writing to or reading from a q4_1 cache, as Qwen 4 does it for one token:
+//   key:    set_rows(cache, concat(R ((x - mu) * s), 0), idx)   the selector key | a zeroed pooled slot of each token
+//   pooled: set_rows(view(cache, pooled slot), R (x * s), idx)   the selector's pooled key
+//   read:   (Rinv get_rows(view(cache, key part), idx)) / s + mu the selector's re-pool read-back
+//   heads:  set_rows(cache, R ((x - mu) * s), idx)   x: n heads of one token, mu and s per head (Qwen 4's K and V)
+// Metal runs key and pooled as one kernel each (GGML_METAL_FUSION_AFFINE_MUL_MAT_SET_ROWS), read and heads as before
+enum q4_1_xform_mode {
+    Q4_1_XFORM_KEY,
+    Q4_1_XFORM_POOLED,
+    Q4_1_XFORM_READ,
+    Q4_1_XFORM_HEADS,
+};
+
+static std::string var_to_str(q4_1_xform_mode mode) {
+    switch (mode) {
+        case Q4_1_XFORM_KEY:    return "key";
+        case Q4_1_XFORM_POOLED: return "pooled";
+        case Q4_1_XFORM_READ:   return "read";
+        case Q4_1_XFORM_HEADS:  return "heads";
+    }
+    return "?";
+}
+
+struct test_q4_1_cache_xform : public test_case {
+    const int64_t d;
+    const int64_t n;      // vectors (tokens, or rows read back; heads: tokens of 2 heads)
+    const int64_t n_rows; // cache rows
+    const q4_1_xform_mode mode;
+    const bool bcast;     // one scale and shift vector for all
+
+    test_q4_1_cache_xform(int64_t d, int64_t n, int64_t n_rows, q4_1_xform_mode mode, bool bcast)
+        : d(d), n(n), n_rows(n_rows), mode(mode), bcast(bcast) {}
+
+    std::string vars() override {
+        return VARS_TO_STR5(d, n, n_rows, mode, bcast);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "Q4_1_CACHE_XFORM";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override {
+        // the fused kernels sum in another order: a few 4-bit codes may round the other way
+        return mode == Q4_1_XFORM_READ ? 5e-6 : 2e-3;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_1, 2*d, n_rows);
+        ggml_set_name(cache, "cache");
+        ggml_tensor * r  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d, d);
+        ggml_tensor * s  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d, bcast ? 1 : n);
+        ggml_tensor * mu = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d, bcast ? 1 : n);
+        ggml_set_name(s, "s");
+
+        ggml_tensor * out = nullptr;
+        switch (mode) {
+            case Q4_1_XFORM_HEADS:
+                {
+                    const int64_t nh = 2;
+                    ggml_tensor * c   = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_1, nh*d, n_rows);
+                    ggml_tensor * x   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d, nh, n);
+                    ggml_tensor * sh  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d, bcast ? 1 : nh);
+                    ggml_tensor * mh  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d, bcast ? 1 : nh);
+                    ggml_tensor * idx = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n);
+                    ggml_set_name(sh, "s");
+                    ggml_set_name(idx, "idx");
+                    ggml_tensor * k = ggml_mul(ctx, ggml_sub(ctx, x, mh), sh);
+                    k = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, r, ggml_reshape_2d(ctx, k, d, nh*n)), d, nh, n);
+                    out = ggml_set_rows(ctx, c, ggml_view_2d(ctx, k, nh*d, n, k->nb[2], 0), idx);
+                } break;
+            case Q4_1_XFORM_KEY:
+                {
+                    ggml_tensor * x   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d, n);
+                    ggml_tensor * idx = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n);
+                    ggml_set_name(idx, "idx");
+                    ggml_tensor * k   = ggml_mul_mat(ctx, r, ggml_mul(ctx, ggml_sub(ctx, x, mu), s));
+                    ggml_tensor * z   = ggml_fill(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d, n), 0.0f);
+                    ggml_tensor * p   = ggml_reshape_3d(ctx, ggml_concat(ctx, k, z, 0), 2*d, 1, n);
+                    out = ggml_set_rows(ctx, cache, ggml_view_2d(ctx, p, 2*d, n, p->nb[2], 0), idx);
+                } break;
+            case Q4_1_XFORM_POOLED:
+                {
+                    ggml_tensor * x   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d, n);
+                    ggml_tensor * idx = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n);
+                    ggml_set_name(idx, "idx");
+                    ggml_tensor * v   = ggml_view_2d(ctx, cache, d, n_rows, cache->nb[1], ggml_row_size(GGML_TYPE_Q4_1, d));
+                    out = ggml_set_rows(ctx, v, ggml_mul_mat(ctx, r, ggml_mul(ctx, x, s)), idx);
+                } break;
+            case Q4_1_XFORM_READ:
+                {
+                    ggml_tensor * idx = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n);
+                    ggml_set_name(idx, "idx");
+                    ggml_tensor * v   = ggml_view_2d(ctx, cache, d, n_rows, cache->nb[1], 0);
+                    out = ggml_add(ctx, ggml_div(ctx, ggml_mul_mat(ctx, r, ggml_get_rows(ctx, v, idx)), s), mu);
+                } break;
+        }
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::random_device rd;
+        std::default_random_engine rng(rd());
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "s") == 0) {
+                init_tensor_uniform(t, 0.5f, 1.5f);
+            } else if (strcmp(t->name, "idx") == 0) {
+                // distinct rows
+                std::vector<int64_t> rows(n_rows);
+                std::iota(rows.begin(), rows.end(), 0);
+                std::shuffle(rows.begin(), rows.end(), rng);
+                if (t->type == GGML_TYPE_I64) {
+                    std::vector<int64_t> v(rows.begin(), rows.begin() + n);
+                    ggml_backend_tensor_set(t, v.data(), 0, n*sizeof(int64_t));
+                } else {
+                    std::vector<int32_t> v(rows.begin(), rows.begin() + n);
+                    ggml_backend_tensor_set(t, v.data(), 0, n*sizeof(int32_t));
+                }
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // mul_mat followed by an add of a residual, which backends may fuse into the mat-mul
 struct test_mul_mat_add : public test_case {
     const ggml_type type_a;
@@ -14151,6 +14280,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat_affine(64,   4, 1, mode, reshape));
             test_cases.emplace_back(new test_mul_mat_affine(1024, 4, 1, mode, reshape));
             // one scale and shift vector for all (Qwen 4's selector: 1 key or 4 query heads of 128, 4 pooled rows)
+            if (mode == MUL_MAT_AFFINE_SCALE_IN && !reshape) {
+                for (q4_1_xform_mode m : { Q4_1_XFORM_KEY, Q4_1_XFORM_POOLED, Q4_1_XFORM_READ, Q4_1_XFORM_HEADS }) {
+                    for (int64_t n : { 1, 4, 7 }) {
+                        test_cases.emplace_back(new test_q4_1_cache_xform(128, n, 64, m, true));
+                        test_cases.emplace_back(new test_q4_1_cache_xform(256, n, 64, m, false));
+                    }
+                }
+            }
             for (int64_t d : { 128, 256 }) {
                 for (int64_t n : { 1, 2, 4, 16 }) {
                     test_cases.emplace_back(new test_mul_mat_affine(d, n, 1, mode, reshape, true));
