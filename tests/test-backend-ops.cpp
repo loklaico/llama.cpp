@@ -9620,6 +9620,36 @@ struct test_scale_silu : public test_case {
     }
 };
 
+// a norm gated by the sigmoid of a view into another tensor (Qwen 4's delta-net output); Metal runs it as one kernel
+struct test_norm_mul_sig : public test_case {
+    const int64_t d;
+    const int64_t n_heads;
+    const int64_t n_tokens;
+
+    test_norm_mul_sig(int64_t d, int64_t n_heads, int64_t n_tokens) : d(d), n_heads(n_heads), n_tokens(n_tokens) {}
+
+    std::string vars() override {
+        return VARS_TO_STR3(d, n_heads, n_tokens);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "NORM_MUL_SIG";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d, n_heads, n_tokens);
+        ggml_tensor * w  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, d);
+        ggml_tensor * zs = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3*d*n_heads, n_tokens);
+        ggml_tensor * z  = ggml_view_3d(ctx, zs, d, n_heads, n_tokens, d*sizeof(float), zs->nb[1], 2*d*n_heads*sizeof(float));
+        ggml_tensor * out = ggml_mul(ctx, ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), w), ggml_sigmoid(ctx, z));
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // a hyper-connection post as Qwen 4 builds it: the block output (the MoE output plus the gated shared expert, or one
 // tensor), the stream weights 2*sigmoid of the injected rows read from a wider tensor; Metal runs it as one kernel
 struct test_hc_post_fused : public test_case {
@@ -14358,6 +14388,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 test_cases.emplace_back(new test_scale_silu(260, 256, 0.25f));
                 test_cases.emplace_back(new test_scale_silu(1028, 1024, 0.25f));
                 test_cases.emplace_back(new test_scale_silu(8, 4, -1.5f));
+                test_cases.emplace_back(new test_norm_mul_sig(128, 32, 1));
+                test_cases.emplace_back(new test_norm_mul_sig(128, 32, 3));
+                test_cases.emplace_back(new test_norm_mul_sig(130, 4, 2));
                 for (bool add : { true, false }) {
                     test_cases.emplace_back(new test_hc_post_fused(2048, 1, add));
                     test_cases.emplace_back(new test_hc_post_fused(2048, 3, add));

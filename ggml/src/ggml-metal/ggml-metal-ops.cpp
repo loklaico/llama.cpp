@@ -5565,6 +5565,30 @@ int ggml_metal_op_norm(ggml_metal_op_t ctx, int idx) {
             }
         }
 
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_NORM_MUL_SIG) {
+            // nodes: RMS_NORM, MUL (weights), SIGMOID (of the gate view), MUL
+            n_fuse = n;
+
+            ctx->count_fusions(fusion);
+
+            const ggml_tensor * m1 = ctx->node(idx + 1);
+            const ggml_tensor * sg = ctx->node(idx + n_fuse - 2);
+            GGML_ASSERT(m1->op == GGML_OP_MUL && sg->op == GGML_OP_UNARY);
+
+            const ggml_tensor * fs[2] = { m1->src[1], sg->src[0] };
+            for (int i = 0; i < 2; ++i) {
+                bid_fuse[i] = ggml_metal_get_buffer_id(fs[i]);
+
+                args.nef1[i + 1] = fs[i]->ne[1];
+                args.nef2[i + 1] = fs[i]->ne[2];
+                args.nef3[i + 1] = fs[i]->ne[3];
+
+                args.nbf1[i + 1] = fs[i]->nb[1];
+                args.nbf2[i + 1] = fs[i]->nb[2];
+                args.nbf3[i + 1] = fs[i]->nb[3];
+            }
+        }
+
         if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_NORM_SCALE) {
             n_fuse = n;
             fused_norm_scale = true;
@@ -5592,9 +5616,11 @@ int ggml_metal_op_norm(ggml_metal_op_t ctx, int idx) {
         }
     }
 
+    const bool fused_norm_sig = n_fuse > 1 && ctx->node(idx + n_fuse - 1)->op == GGML_OP_MUL && ctx->node(idx + n_fuse - 2)->op == GGML_OP_UNARY;
+
     auto pipeline = fused_norm_scale ?
         ggml_metal_library_get_pipeline_norm_scale(lib, op) :
-        ggml_metal_library_get_pipeline_norm(lib, op, n_fuse);
+        ggml_metal_library_get_pipeline_norm(lib, op, fused_norm_sig ? 4 : n_fuse);
 
     int nth = 32; // SIMD width
 
