@@ -230,18 +230,51 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
     // if the condition is not satisfied, we put a memory barrier and clear all ranges
     // otherwise, we add the new ranges to the encoding context and process the node concurrently
     //
-    {
-        bool is_concurrent = ggml_metal_op_concurrency_check(ctx, node);
+    // a fused group whose kernel writes only its last node (the learned-transform fusions): its ranges are the sources
+    // it does not produce itself and the last node, so that the memory of its never-written intermediate nodes, which
+    // the allocator may share with other dead tensors, does not force a barrier (GGML_METAL_FUSION_RANGES_ALL=1: all
+    // nodes, as for the other fusions)
+    const ggml_tensor * group[GGML_METAL_FUSION_MAX];
+    int n_group = 0;
 
-        if (is_concurrent && ctx->use_fusion()) {
-            int n_fuse = 1;
-            const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n_fuse);
-            if (fusion) {
-                // every node of the group contributes sources and destinations, check all of them
-                for (int j = 0; j < n_fuse; ++j) {
-                    if (!ggml_mem_ranges_check(ctx->mem_ranges, ctx->node(idx + j))) {
-                        is_concurrent = false;
+    {
+        bool is_concurrent = false;
+
+        static const bool ranges_all = getenv("GGML_METAL_FUSION_RANGES_ALL") != nullptr;
+
+        if (ctx->mem_ranges && ctx->use_fusion() && !ranges_all) {
+            int nf = 1;
+            const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &nf);
+            if (fusion && nf > 1 && nf <= GGML_METAL_FUSION_MAX) {
+                switch (ggml_metal_fusion_get_id(fusion)) {
+                    case GGML_METAL_FUSION_AFFINE_MUL_MAT:
+                    case GGML_METAL_FUSION_MUL_MAT_AFFINE:
+                    case GGML_METAL_FUSION_AFFINE_MUL_MAT_SET_ROWS:
+                        for (int j = 0; j < nf; ++j) {
+                            group[n_group++] = ctx->node(idx + j);
+                        }
                         break;
+                    default:
+                        break;
+                }
+            }
+        }
+
+        if (n_group > 0) {
+            is_concurrent = ggml_mem_ranges_check_group(ctx->mem_ranges, group, n_group);
+        } else {
+            is_concurrent = ggml_metal_op_concurrency_check(ctx, node);
+
+            if (is_concurrent && ctx->use_fusion()) {
+                int n_fuse = 1;
+                const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n_fuse);
+                if (fusion) {
+                    // every node of the group contributes sources and destinations, check all of them
+                    for (int j = 0; j < n_fuse; ++j) {
+                        if (!ggml_mem_ranges_check(ctx->mem_ranges, ctx->node(idx + j))) {
+                            is_concurrent = false;
+                            break;
+                        }
                     }
                 }
             }
@@ -540,9 +573,15 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
     }
 
     // update the mem ranges in the encoding context
-    for (int i = 0; i < n_fuse; ++i) {
-        if (!ggml_metal_op_concurrency_add(ctx, ctx->node(idx + i))) {
-            ggml_metal_op_concurrency_reset(ctx);
+    if (n_group > 0) {
+        // the group was checked as one kernel: the op encoders fuse every group the fusion table returns
+        GGML_ASSERT(n_fuse == n_group);
+        ggml_mem_ranges_add_group(ctx->mem_ranges, group, n_group);
+    } else {
+        for (int i = 0; i < n_fuse; ++i) {
+            if (!ggml_metal_op_concurrency_add(ctx, ctx->node(idx + i))) {
+                ggml_metal_op_concurrency_reset(ctx);
+            }
         }
     }
 
@@ -2849,6 +2888,59 @@ static int ggml_metal_op_mul_mat_affine(ggml_metal_op_t ctx, int idx, int n_fuse
     return n_fuse;
 }
 
+// [SUB +] MUL + MUL_MAT [+ FILL(0) + CONCAT] + SET_ROWS to q4_1, n_fuse nodes from idx on: a small dense F32 matrix
+// times a few scaled (and shifted) vectors, quantized and stored as cache rows, in a single dispatch
+// the fusion table has checked the shapes (ggml_metal_fusion_check_mul_mat_q4_1_store)
+static int ggml_metal_op_mul_mat_aff_set_rows(ggml_metal_op_t ctx, int idx, int n_fuse) {
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    const ggml_tensor * first = ctx->node(idx);
+
+    const bool has_sub = first->op == GGML_OP_SUB;
+
+    const ggml_tensor * ml = ctx->node(idx + (has_sub ? 1 : 0));
+    const ggml_tensor * mm = ctx->node(idx + (has_sub ? 2 : 1));
+    const ggml_tensor * sr = ctx->node(idx + n_fuse - 1);
+
+    GGML_ASSERT(mm->op == GGML_OP_MUL_MAT && sr->op == GGML_OP_SET_ROWS && sr->type == GGML_TYPE_Q4_1);
+
+    const ggml_tensor * x  = has_sub ? first->src[0] : ml->src[0];
+    const ggml_tensor * s  = ml->src[1];
+    const ggml_tensor * mu = has_sub ? first->src[1] : s;
+
+    const int32_t d     = mm->src[0]->ne[0];
+    const int32_t n_vec = mm->src[1]->ne[1];
+    const int32_t nz    = sr->ne[0] - d;
+
+    ggml_metal_kargs_mul_mv_aff_set_rows args = {
+        /*.d     =*/ d,
+        /*.nb01  =*/ mm->src[0]->nb[1],
+        /*.n_vec =*/ n_vec,
+        /*.nbx1  =*/ (uint64_t) d*sizeof(float),
+        /*.ns1   =*/ (int32_t) (ggml_nelements(s)/d),
+        /*.nzero =*/ nz/32,
+        /*.nbd1  =*/ sr->nb[1],
+    };
+
+    auto pipeline = ggml_metal_library_get_pipeline_mul_mv_aff_set_rows_q4_1(lib, sr->src[1]->type == GGML_TYPE_I64, has_sub ? 2 : 1);
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(mm->src[0]), 1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(x),          2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(s),          3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(mu),         4);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(sr->src[1]), 5);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(sr),         6);
+
+    ggml_metal_encoder_set_threadgroup_memory_size(enc, 4*32*sizeof(float), 0);
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, (d + nz)/32, (n_vec + 3)/4, 1, 32, 4, 1);
+
+    return n_fuse;
+}
+
 // the generic mat-vec kernel, or its 2-row Q4_0 variant if nc
 static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
@@ -5006,6 +5098,12 @@ int ggml_metal_op_bin(ggml_metal_op_t ctx, int idx) {
         if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_AFFINE_MUL_MAT) {
             ctx->count_fusions(fusion);
             return ggml_metal_op_mul_mat_affine(ctx, idx, n_fuse, false);
+        }
+
+        // the same, the results stored as q4_1 cache rows
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_AFFINE_MUL_MAT_SET_ROWS) {
+            ctx->count_fusions(fusion);
+            return ggml_metal_op_mul_mat_aff_set_rows(ctx, idx, n_fuse);
         }
     }
 
