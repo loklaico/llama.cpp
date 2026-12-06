@@ -3211,6 +3211,9 @@ static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
         /*.nr0  =*/ nr0,
         /*.r2   =*/ r2,
         /*.r3   =*/ r3,
+        /*.epi_scale =*/ 1.0f, // no epilogue (FC_mul_mv_epi off)
+        /*.epi_bias  =*/ 0.0f,
+        /*.epi_n2    =*/ 0,
     };
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);
