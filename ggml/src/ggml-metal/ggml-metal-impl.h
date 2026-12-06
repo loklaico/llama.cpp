@@ -1446,6 +1446,12 @@ typedef struct {
     float    scale;
 } ggml_metal_kargs_dsv4_hc_pre;
 
+// the hc_gate mat-vec with DSV4_HC_PRE (gated) in its epilogue (kernel_mul_mv_*_hc_pre)
+typedef struct {
+    ggml_metal_kargs_mul_mv      mv;
+    ggml_metal_kargs_dsv4_hc_pre pre;
+} ggml_metal_kargs_mul_mv_hc_pre;
+
 typedef struct {
     int32_t  n_embd;
     int32_t  n_tokens;
