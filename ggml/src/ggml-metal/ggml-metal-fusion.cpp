@@ -1283,6 +1283,101 @@ static bool ggml_metal_fusion_check_norm_mul_sig(
         ggml_is_contiguous(m2);
 }
 
+// ADD (alpha + dt) -> SOFTPLUS -> MUL (A) [the gate] -> ... SIGMOID [beta] -> ... GATED_DELTA_NET [-> CPY into the cache]:
+// the delta net computes its gate and beta from the raw rows (Qwen 4's delta-net layers, G == 1, no replay)
+static bool ggml_metal_fusion_check_gdn_gb(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    static const bool disabled = getenv("GGML_METAL_FUSION_HC_DISABLE") != nullptr;
+    if (disabled) {
+        return false;
+    }
+
+    const std::vector<ggml_op> & ops_all = fusion->ops_all;
+
+    const int n_ops     = (int) fusion->ops.size();
+    const int raw_start = node_idxs[idx];
+    const int raw_end   = node_idxs[idx + n_ops - 1];
+    const int raw_count = raw_end - raw_start + 1;
+
+    if (raw_count != (int) ops_all.size() || raw_count > GGML_METAL_FUSION_MAX) {
+        return false;
+    }
+
+    int raw_idxs[GGML_METAL_FUSION_MAX];
+    for (int i = 0; i < raw_count; ++i) {
+        raw_idxs[i] = raw_start + i;
+        if (gf->nodes[raw_start + i]->op != ops_all[i]) {
+            return false;
+        }
+    }
+
+    // the views and reshapes read tensors from outside the group (the beta rows, the state, the cache), and the delta
+    // net's output (the attention rows) is read after it: outputs
+    int outputs[GGML_METAL_FUSION_MAX];
+    int n_out = 0;
+    outputs[n_out++] = raw_end;
+    for (int i = 0; i < raw_count - 1; ++i) {
+        const ggml_op op = gf->nodes[raw_start + i]->op;
+        if (op == GGML_OP_VIEW || op == GGML_OP_RESHAPE || op == GGML_OP_GATED_DELTA_NET) {
+            outputs[n_out++] = raw_start + i;
+        }
+    }
+    if (!ggml_can_fuse_subgraph_ext(gf, raw_idxs, raw_count, ops_all.data(), outputs, n_out)) {
+        return false;
+    }
+
+    const ggml_tensor * ad  = nodes[0];
+    const ggml_tensor * sp  = nodes[1];
+    const ggml_tensor * ml  = nodes[2];
+    const ggml_tensor * sg  = nodes[3];
+    const ggml_tensor * gdn = nodes[4];
+
+    if (ggml_get_unary_op(sp) != GGML_UNARY_OP_SOFTPLUS || ggml_get_unary_op(sg) != GGML_UNARY_OP_SIGMOID ||
+        sp->src[0] != ad || ml->src[0] != sp || gdn->op != GGML_OP_GATED_DELTA_NET || gdn->src[6] != nullptr) {
+        return false;
+    }
+
+    const ggml_tensor * g = gdn->src[3];
+    const ggml_tensor * b = gdn->src[4];
+
+    // the gate as a reshape of the MUL, one value per head (G == 1); beta the SIGMOID
+    const ggml_tensor * gv = g->view_src ? g->view_src : g;
+    if (gv != ml || b != sg || g->ne[0] != 1 || ggml_nelements(ml) != ggml_nelements(g)) {
+        return false;
+    }
+
+    const ggml_tensor * alpha = ad->src[0];
+    const ggml_tensor * dt    = ad->src[1];
+    const ggml_tensor * A     = ml->src[1];
+    const ggml_tensor * beta  = sg->src[0];
+
+    const int64_t H = gdn->src[2]->ne[1];
+
+    // alpha [H, T, S] and beta [1, H, T, S]: one float per head, rows per token and sequence; dt and A [H]
+    if (alpha->type != GGML_TYPE_F32 || beta->type != GGML_TYPE_F32 || dt->type != GGML_TYPE_F32 || A->type != GGML_TYPE_F32 ||
+        ad->type != GGML_TYPE_F32 || sp->type != GGML_TYPE_F32 || ml->type != GGML_TYPE_F32 || sg->type != GGML_TYPE_F32 ||
+        alpha->ne[0] != H || alpha->nb[0] != sizeof(float) || beta->ne[0] != 1 || beta->ne[1] != H || beta->nb[1] != sizeof(float) ||
+        ggml_nelements(dt) != H || ggml_nelements(A) != H || !ggml_is_contiguous(dt) || !ggml_is_contiguous(A) ||
+        !ggml_are_same_shape(ad, alpha) || !ggml_are_same_shape(ml, alpha)) {
+        return false;
+    }
+
+    if (n_ops == 6) {
+        // the trailing cache copy, as GGML_METAL_FUSION_GDN_CACHE takes it
+        const ggml_tensor * tail[2] = { gdn, nodes[5] };
+        if (!ggml_metal_fusion_check_gdn_cache(fusion, tail, gf, node_idxs, idx + 4, mode)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 // ---- patterns ------------------------------------------------------------
 
 static const std::vector<ggml_op> ops_norm_mul         = { GGML_OP_NORM, GGML_OP_MUL };
@@ -1303,6 +1398,8 @@ static const std::vector<ggml_op> ops_add_7 = { GGML_OP_ADD, GGML_OP_ADD, GGML_O
 static const std::vector<ggml_op> ops_snake = { GGML_OP_MUL, GGML_OP_SIN, GGML_OP_SQR, GGML_OP_MUL, GGML_OP_ADD };
 
 static const std::vector<ggml_op> ops_gdn_cache = { GGML_OP_GATED_DELTA_NET, GGML_OP_CPY };
+static const std::vector<ggml_op> ops_gdn_gb_cache = { GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_VIEW, GGML_OP_UNARY, GGML_OP_RESHAPE, GGML_OP_GATED_DELTA_NET, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_CPY };
+static const std::vector<ggml_op> ops_gdn_gb       = { GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_VIEW, GGML_OP_UNARY, GGML_OP_RESHAPE, GGML_OP_GATED_DELTA_NET };
 
 static const std::vector<ggml_op> ops_ssm_conv_silu = { GGML_OP_SSM_CONV, GGML_OP_UNARY };
 
@@ -1376,6 +1473,8 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_SNAKE, ops_snake, {}, false, ggml_metal_fusion_check_snake },
 
     { GGML_METAL_FUSION_GDN_CACHE, ops_gdn_cache, {}, true, ggml_metal_fusion_check_gdn_cache },
+    { GGML_METAL_FUSION_GDN_GB,    ops_gdn_gb_cache, {}, true, ggml_metal_fusion_check_gdn_gb },
+    { GGML_METAL_FUSION_GDN_GB,    ops_gdn_gb,       {}, true, ggml_metal_fusion_check_gdn_gb },
 
     { GGML_METAL_FUSION_TOPK_MOE, ops_topk_moe,                     {1}, true, ggml_metal_fusion_check_topk_moe },
     { GGML_METAL_FUSION_TOPK_MOE, ops_topk_moe_scale,               {1}, true, ggml_metal_fusion_check_topk_moe },
