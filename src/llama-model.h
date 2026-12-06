@@ -7,8 +7,10 @@
 #include "llama-memory.h"
 #include "llama-vocab.h"
 
+#include <future>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -1030,6 +1032,14 @@ struct llama_model {
     // which tensors can be prefetched - driven by TENSOR_READ_LAZY
     std::unordered_set<const ggml_tensor *> can_prefetch;
 
+    // llama_model_prefetch_tokens(): read the n-gram table rows of the next batch in the background
+    void prefetch_tokens(const llama_token * tokens, int32_t n_tokens, int32_t n_before) const;
+    // the rows a batch gathers, prefetched as before except the ones read ahead for it
+    void prefetch_ple_rows(const ggml_tensor * table, const std::vector<int32_t> & rows) const;
+    mutable std::mutex           ple_ahead_mutex;
+    mutable std::vector<int32_t> ple_ahead_rows; // sorted: the rows the last hint read ahead
+    mutable std::future<void>    ple_ahead_job;
+
     // statically allocated context for assigning
     struct llama_meta_device_get_split_state_userdata get_split_state_ud;
 
@@ -1119,6 +1129,10 @@ protected:
 };
 
 llama_model * llama_model_create(llm_arch arch, const llama_model_params & params);
+
+// The n-gram table rows (one per head, hparams.ple_n_heads) that token `tok` gathers, with the n_gram - 1 tokens
+// before it in `prev` (oldest first, LLAMA_TOKEN_NULL where there is none): Qwen 4's per-layer n-gram embeddings
+void llama_qwen4exp_ple_rows(const llama_hparams & hparams, llama_token tok, const llama_token * prev, int32_t * rows);
 llama_model * llama_model_create(llama_model_loader & ml, const llama_model_params & params);
 
 // model must inherit from this
