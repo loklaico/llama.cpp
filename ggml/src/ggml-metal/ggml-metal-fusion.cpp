@@ -1079,6 +1079,141 @@ static bool ggml_metal_fusion_check_mul_mat_q4_1_store(
         (ix->type == GGML_TYPE_I64 || ix->type == GGML_TYPE_I32) && ggml_is_contiguous(ix) && ggml_nelements(ix) == n_vec;
 }
 
+// SCALE -> VIEW (the leading part of the result) -> SILU: the scaled tensor and the SILU of its leading part from one
+// kernel; the scaled tensor stays an output (Qwen 4's hyper-connections: the hc_down rows go through SILU, the
+// hc_inject rows at the end are read later). Both results as the separate kernels compute them, float4 at a time
+static bool ggml_metal_fusion_check_scale_silu(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(mode);
+
+    // GGML_METAL_FUSION_HC_DISABLE=1: keep the hyper-connection ops (SCALE + SILU, the post) as separate kernels
+    static const bool disabled = getenv("GGML_METAL_FUSION_HC_DISABLE") != nullptr;
+    if (disabled) {
+        return false;
+    }
+
+    const std::vector<ggml_op> & ops_all = fusion->ops_all;
+
+    const int raw_start = node_idxs[idx];
+    const int raw_end   = node_idxs[idx + (int) fusion->ops.size() - 1];
+    const int raw_count = raw_end - raw_start + 1;
+
+    if (raw_count != (int) ops_all.size()) {
+        return false;
+    }
+
+    int raw_idxs[GGML_METAL_FUSION_MAX];
+    for (int i = 0; i < raw_count; ++i) {
+        raw_idxs[i] = raw_start + i;
+        if (gf->nodes[raw_start + i]->op != ops_all[i]) {
+            return false;
+        }
+    }
+
+    // the scaled tensor is read after the group too
+    const int outputs[2] = { raw_start, raw_end };
+    if (!ggml_can_fuse_subgraph_ext(gf, raw_idxs, raw_count, ops_all.data(), outputs, 2)) {
+        return false;
+    }
+
+    const ggml_tensor * sc = nodes[0];
+    const ggml_tensor * si = nodes[1];
+    const ggml_tensor * v  = gf->nodes[raw_start + 1];
+
+    return ggml_get_unary_op(si) == GGML_UNARY_OP_SILU && si->src[0] == v && v->src[0] == sc && v->view_offs == 0 &&
+        sc->type == GGML_TYPE_F32 && sc->src[0]->type == GGML_TYPE_F32 && si->type == GGML_TYPE_F32 &&
+        ggml_is_contiguous(sc->src[0]) && ggml_is_contiguous(sc) && ggml_is_contiguous(v) && ggml_is_contiguous(si) &&
+        ggml_nelements(sc) % 4 == 0 && ggml_nelements(si) % 4 == 0 && ggml_nelements(si) <= ggml_nelements(sc);
+}
+
+// [ADD (the block output as a sum of two) -> VIEW ->] SIGMOID -> SCALE (the stream weights) -> DSV4_HC_POST without
+// comb, 4 streams: one kernel computes the block output, the weights and the post (Qwen 4's hyper-connection post: the
+// MoE output plus the gated shared expert; the weights 2*sigmoid of the injected rows), as the separate kernels do
+static bool ggml_metal_fusion_check_hc_post(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(mode);
+
+    // GGML_METAL_FUSION_HC_DISABLE=1: keep the hyper-connection ops (SCALE + SILU, the post) as separate kernels
+    static const bool disabled = getenv("GGML_METAL_FUSION_HC_DISABLE") != nullptr;
+    if (disabled) {
+        return false;
+    }
+
+    const std::vector<ggml_op> & ops_all = fusion->ops_all;
+
+    const int n_ops     = (int) fusion->ops.size();
+    const int raw_start = node_idxs[idx];
+    const int raw_end   = node_idxs[idx + n_ops - 1];
+    const int raw_count = raw_end - raw_start + 1;
+
+    if (raw_count != (int) ops_all.size()) {
+        return false;
+    }
+
+    int raw_idxs[GGML_METAL_FUSION_MAX];
+    for (int i = 0; i < raw_count; ++i) {
+        raw_idxs[i] = raw_start + i;
+        if (gf->nodes[raw_start + i]->op != ops_all[i]) {
+            return false;
+        }
+    }
+
+    // the VIEW of the injected rows reads a tensor from outside the group: it counts as an output, as views of
+    // non-constant tensors are refused otherwise; the data flow is checked below
+    int outputs[GGML_METAL_FUSION_MAX];
+    int n_out = 0;
+    outputs[n_out++] = raw_end;
+    for (int i = 0; i < raw_count - 1; ++i) {
+        if (gf->nodes[raw_start + i]->op == GGML_OP_VIEW) {
+            outputs[n_out++] = raw_start + i;
+        }
+    }
+    if (!ggml_can_fuse_subgraph_ext(gf, raw_idxs, raw_count, ops_all.data(), outputs, n_out)) {
+        return false;
+    }
+
+    const bool has_add = nodes[0]->op == GGML_OP_ADD;
+
+    const ggml_tensor * ad = has_add ? nodes[0] : nullptr;
+    const ggml_tensor * sg = nodes[has_add ? 1 : 0];
+    const ggml_tensor * sc = nodes[has_add ? 2 : 1];
+    const ggml_tensor * hp = nodes[n_ops - 1];
+
+    const ggml_tensor * x   = hp->src[0];
+    const ggml_tensor * res = hp->src[1];
+    const ggml_tensor * inj = sg->src[0];
+
+    if (hp->src[3] != nullptr || hp->src[2] != sc || sc->src[0] != sg || ggml_get_unary_op(sg) != GGML_UNARY_OP_SIGMOID ||
+        (ad && x != ad) || res->ne[1] != 4 || hp->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32 ||
+        res->type != GGML_TYPE_F32 || inj->type != GGML_TYPE_F32 || sg->type != GGML_TYPE_F32 || sc->type != GGML_TYPE_F32 ||
+        inj->ne[0] != 4 || inj->ne[1] != x->ne[1] || inj->ne[2] != 1 || inj->ne[3] != 1 || inj->nb[0] != sizeof(float) ||
+        !ggml_is_contiguous(sg) || !ggml_is_contiguous(sc)) {
+        return false;
+    }
+
+    if (ad) {
+        // the view between ADD and SIGMOID is the injected rows the sigmoid reads, from outside the group
+        const ggml_tensor * v = gf->nodes[raw_start + 1];
+        if (v != inj || ad->src[0]->type != GGML_TYPE_F32 || ad->src[1]->type != GGML_TYPE_F32 ||
+            !ggml_are_same_shape(ad->src[0], ad) || !ggml_are_same_shape(ad->src[1], ad) ||
+            ad->src[0]->nb[0] != sizeof(float) || ad->src[1]->nb[0] != sizeof(float)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 // ---- patterns ------------------------------------------------------------
 
 static const std::vector<ggml_op> ops_norm_mul         = { GGML_OP_NORM, GGML_OP_MUL };
@@ -1137,6 +1272,9 @@ static const std::vector<ggml_op> ops_mul_r_mul_mat     = { GGML_OP_MUL, GGML_OP
 static const std::vector<ggml_op> ops_mul_mat_mul_add   = { GGML_OP_MUL_MAT, GGML_OP_MUL, GGML_OP_ADD };
 static const std::vector<ggml_op> ops_mul_mat_r_mul_add = { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_MUL, GGML_OP_ADD };
 static const std::vector<ggml_op> ops_mul_mat_div_add   = { GGML_OP_MUL_MAT, GGML_OP_DIV, GGML_OP_ADD };
+static const std::vector<ggml_op> ops_scale_v_unary     = { GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY };
+static const std::vector<ggml_op> ops_add_v_sig_scale_hc_post = { GGML_OP_ADD, GGML_OP_VIEW, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+static const std::vector<ggml_op> ops_sig_scale_hc_post       = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
 
 static const std::vector<ggml_op> ops_sub_mul_mul_mat_zero_set_rows = { GGML_OP_SUB, GGML_OP_MUL, GGML_OP_MUL_MAT, GGML_OP_FILL, GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_VIEW, GGML_OP_SET_ROWS };
 static const std::vector<ggml_op> ops_mul_mul_mat_v_set_rows        = { GGML_OP_MUL, GGML_OP_MUL_MAT, GGML_OP_VIEW, GGML_OP_SET_ROWS };
@@ -1204,6 +1342,9 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_MUL_MAT_AFFINE, ops_mul_mat_mul_add,   {}, true, ggml_metal_fusion_check_mul_mat_affine },
     { GGML_METAL_FUSION_MUL_MAT_AFFINE, ops_mul_mat_r_mul_add, {}, true, ggml_metal_fusion_check_mul_mat_affine },
     { GGML_METAL_FUSION_MUL_MAT_AFFINE, ops_mul_mat_div_add,   {}, true, ggml_metal_fusion_check_mul_mat_affine },
+    { GGML_METAL_FUSION_SCALE_SILU,     ops_scale_v_unary,     {}, true, ggml_metal_fusion_check_scale_silu },
+    { GGML_METAL_FUSION_HC_POST,        ops_add_v_sig_scale_hc_post, {}, true, ggml_metal_fusion_check_hc_post },
+    { GGML_METAL_FUSION_HC_POST,        ops_sig_scale_hc_post,       {}, true, ggml_metal_fusion_check_hc_post },
     { GGML_METAL_FUSION_AFFINE_MUL_MAT_SET_ROWS, ops_sub_mul_mul_mat_zero_set_rows, {}, true, ggml_metal_fusion_check_mul_mat_q4_1_store },
     { GGML_METAL_FUSION_AFFINE_MUL_MAT_SET_ROWS, ops_mul_mul_mat_v_set_rows,        {}, true, ggml_metal_fusion_check_mul_mat_q4_1_store },
     { GGML_METAL_FUSION_AFFINE_MUL_MAT_SET_ROWS, ops_mul_mul_mat_set_rows,          {}, true, ggml_metal_fusion_check_mul_mat_q4_1_store },
