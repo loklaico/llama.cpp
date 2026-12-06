@@ -1531,11 +1531,11 @@ const ggml_metal_fusion * ggml_metal_fusion_next(
 
         const ggml_tensor * nodes[GGML_METAL_FUSION_MAX];
 
-        // the op sequence must match exactly
+        // the op sequence must match exactly, every node computed (a node without the compute flag is skipped)
         bool ok = true;
         for (int j = 0; j < n_ops; j++) {
             nodes[j] = gf->nodes[node_idxs[idx + j]];
-            if (nodes[j]->op != fusion.ops[j]) {
+            if (nodes[j]->op != fusion.ops[j] || (nodes[j]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
                 ok = false;
                 break;
             }
