@@ -9798,6 +9798,41 @@ struct test_hc_post_fused : public test_case {
     }
 };
 
+// Qwen 4's hc_gate: one vector times a [k, 4*n_embd] matrix, its [n_embd, 4] result gating the hyper-connection pre of
+// x; Metal runs the mat-vec with the pre in its epilogue
+struct test_mul_mat_hc_pre : public test_case {
+    const ggml_type type;
+    const int64_t   n_embd;
+    const int64_t   k;
+
+    test_mul_mat_hc_pre(ggml_type type, int64_t n_embd, int64_t k) : type(type), n_embd(n_embd), k(k) {}
+
+    std::string vars() override {
+        return VARS_TO_STR3(type, n_embd, k);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_HC_PRE";
+    }
+
+    double max_nmse_err() override {
+        return 5e-4; // same as test_mul_mat (the CPU reference quantizes the vector)
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, 4, 1);
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, type, k, 4*n_embd);
+        ggml_tensor * v = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
+        ggml_tensor * g = ggml_mul_mat(ctx, w, v);
+        ggml_tensor * out = ggml_dsv4_hc_pre_gated(ctx, x, ggml_reshape_3d(ctx, g, n_embd, 4, 1), 0.25f);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // a learned cache transform writing to or reading from a q4_1 cache, as Qwen 4 does it for one token:
 //   key:    set_rows(cache, concat(R ((x - mu) * s), 0), idx)   the selector key | a zeroed pooled slot of each token
 //   pooled: set_rows(view(cache, pooled slot), R (x * s), idx)   the selector's pooled key
@@ -14508,6 +14543,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                     for (int64_t k : { 96, 256, 288, 512, 768, 1056 }) {
                         test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 1000, 1, k, {1, 1}, {1, 1}));
                     }
+                }
+                // the hc_gate mat-vec with the pre in its epilogue
+                for (ggml_type t : { GGML_TYPE_Q8_0, GGML_TYPE_BF16 }) {
+                    test_cases.emplace_back(new test_mul_mat_hc_pre(t, 2048, 256));
+                    test_cases.emplace_back(new test_mul_mat_hc_pre(t, 100, 1024));
+                    test_cases.emplace_back(new test_mul_mat_hc_pre(t, 64, 96));
                 }
                 for (ggml_type t : { GGML_TYPE_BF16, GGML_TYPE_Q8_0 }) {
                     test_cases.emplace_back(new test_mul_mat_scale_silu(t, 8192, 260, 256));

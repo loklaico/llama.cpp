@@ -3233,6 +3233,100 @@ static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
+// the hc_gate mat-vec with DSV4_HC_PRE in its epilogue (GGML_METAL_FUSION_MUL_MAT_HC_PRE): a threadgroup per column of
+// the [n_embd, 4] gate with the simdgroup count the plain mat-vec kernel gets for these rows
+static int ggml_metal_op_mul_mat_hc_pre(ggml_metal_op_t ctx, int idx, int n_fuse) {
+    ggml_tensor * op = ctx->node(idx);
+
+    const ggml_tensor * hp = ctx->node(idx + n_fuse - 1);
+    GGML_ASSERT(n_fuse == 2 && hp->op == GGML_OP_DSV4_HC_PRE);
+
+    const ggml_tensor * x = hp->src[0];
+    const ggml_tensor * w = hp->src[1];
+
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
+    GGML_TENSOR_LOCALS(uint64_t, nb0, op->src[0], nb);
+    GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);
+    GGML_TENSOR_LOCALS(uint64_t, nb1, op->src[1], nb);
+    GGML_TENSOR_LOCALS( int32_t, ne,  op,         ne);
+
+    const int nsg = ggml_metal_library_get_pipeline_mul_mv(lib, op).nsg;
+
+    const char * base = op->src[0]->type == GGML_TYPE_Q8_0 ? "kernel_mul_mv_q8_0_f32_hc_pre" : "kernel_mul_mv_bf16_f32_4_hc_pre";
+
+    char name[256];
+    snprintf(name, 256, "%s_nsg=%d", base, nsg);
+
+    auto pipeline = ggml_metal_library_get_pipeline(lib, name);
+    if (!pipeline.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+        ggml_metal_cv_set_int16(cv, nsg, FC_MUL_MV + 0);
+        ggml_metal_cv_set_int16(cv, 1,   FC_MUL_MV + 2);
+        ggml_metal_cv_set_int16(cv, 1,   FC_MUL_MV + 3);
+        ggml_metal_cv_set_int16(cv, 1,   FC_MUL_MV + 4);
+        ggml_metal_cv_set_bool (cv, false, FC_MUL_MV + 5);
+        pipeline = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+        ggml_metal_cv_free(cv);
+    }
+
+    ggml_metal_kargs_mul_mv_hc_pre args = {
+        /*.mv =*/ {
+            /*.ne00 =*/ ne00,
+            /*.ne01 =*/ ne01,
+            /*.ne02 =*/ ne02,
+            /*.nb00 =*/ nb00,
+            /*.nb01 =*/ nb01,
+            /*.nb02 =*/ nb02,
+            /*.nb03 =*/ nb03,
+            /*.ne10 =*/ ne10,
+            /*.ne11 =*/ ne11,
+            /*.ne12 =*/ ne12,
+            /*.nb10 =*/ nb10,
+            /*.nb11 =*/ nb11,
+            /*.nb12 =*/ nb12,
+            /*.nb13 =*/ nb13,
+            /*.ne0  =*/ ne0,
+            /*.ne1  =*/ ne1,
+            /*.nr0  =*/ 4,
+            /*.r2   =*/ 1,
+            /*.r3   =*/ 1,
+            /*.epi_scale =*/ 1.0f,
+            /*.epi_bias  =*/ 0.0f,
+            /*.epi_n2    =*/ 0,
+        },
+        /*.pre =*/ {
+            /*.n_embd   =*/ (int32_t) x->ne[0],
+            /*.n_tokens =*/ (int32_t) x->ne[2],
+            /*.nb_x0    =*/ x->nb[0],
+            /*.nb_x1    =*/ x->nb[1],
+            /*.nb_x2    =*/ x->nb[2],
+            /*.nb_w0    =*/ w->nb[0],
+            /*.nb_w1    =*/ w->nb[1],
+            /*.nb_w2    =*/ w->nb[2],
+            /*.nb_d0    =*/ hp->nb[0],
+            /*.nb_d1    =*/ hp->nb[1],
+            /*.scale    =*/ ggml_get_op_params_f32(hp, 0),
+        },
+    };
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(x),          4);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(hp),         5);
+
+    ggml_metal_encoder_set_threadgroup_memory_size(enc, 4*32*sizeof(float), 0);
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, args.pre.n_embd, args.pre.n_tokens, 1, 32, nsg, 1);
+
+    return n_fuse;
+}
+
 // ggml_metal_op_mul_mat_mv with the SCALE + SILU of GGML_METAL_FUSION_MUL_MAT_SCALE_SILU in the kernel's epilogue: the
 // result goes to the SCALE node, the SILU of its leading rows to the SILU node
 static int ggml_metal_op_mul_mat_mv_epi(ggml_metal_op_t ctx, int idx, int n_fuse) {
@@ -3563,6 +3657,11 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
         const int n_fuse = ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_MUL_MAT_SCALE_SILU);
         if (n_fuse > 1) {
             return ggml_metal_op_mul_mat_mv_epi(ctx, idx, n_fuse);
+        }
+
+        // the hc_gate mat-vec with the pre in its epilogue
+        if (ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_MUL_MAT_HC_PRE) > 1) {
+            return ggml_metal_op_mul_mat_hc_pre(ctx, idx, 2);
         }
 
         return ggml_metal_op_mul_mat_mv(ctx, idx);
