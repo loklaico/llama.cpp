@@ -12425,6 +12425,80 @@ struct test_lightning_indexer : public test_case {
     }
 };
 
+// the lightning indexer over keys gathered by row ids from the second half of cache rows (Qwen 4's selector: the pooled
+// keys); Metal reads a quantized cache's rows in place
+struct test_lightning_indexer_rows : public test_case {
+    const int64_t   nh;      // num indexer heads
+    const int64_t   kv;      // keys gathered
+    const int64_t   n_cells; // cache rows
+    const int64_t   nb;      // batch size
+    const ggml_type type_K;
+
+    std::string vars() override {
+        return VARS_TO_STR5(nh, kv, n_cells, nb, type_K);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "LIGHTNING_INDEXER_ROWS";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override {
+        return 1e-6;
+    }
+
+    test_lightning_indexer_rows(int64_t nh, int64_t kv, int64_t n_cells, int64_t nb, ggml_type type_K)
+        : nh(nh), kv(kv), n_cells(n_cells), nb(nb), type_K(type_K) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t hsk = 128;
+
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hsk, nh, nb, 1);
+        ggml_set_name(q, "q");
+
+        ggml_tensor * cache = ggml_new_tensor_2d(ctx, type_K, 2*hsk, n_cells);
+        ggml_set_name(cache, "cache");
+
+        ggml_tensor * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, kv);
+        ggml_set_name(ids, "ids");
+
+        ggml_tensor * pooled = ggml_view_2d(ctx, cache, hsk, n_cells, cache->nb[1], ggml_row_size(type_K, hsk));
+        ggml_tensor * k = ggml_reshape_3d(ctx, ggml_get_rows(ctx, pooled, ids), hsk, 1, kv);
+
+        ggml_tensor * w = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, nh, nb, 1, 1);
+        ggml_set_name(w, "w");
+
+        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, 1);
+        ggml_set_name(m, "m");
+
+        ggml_tensor * out = ggml_lightning_indexer(ctx, q, k, w, m);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 rng(1205);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "m") == 0) {
+                init_tensor_kq_mask(t);
+            } else if (strcmp(t->name, "ids") == 0) {
+                std::vector<int32_t> rows(n_cells);
+                for (int64_t i = 0; i < n_cells; ++i) {
+                    rows[i] = (int32_t) i;
+                }
+                std::shuffle(rows.begin(), rows.end(), rng);
+                rows.resize(kv);
+                ggml_backend_tensor_set(t, rows.data(), 0, kv*sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_TOP_K_MASK
 struct test_top_k_mask : public test_case {
     const ggml_type type;
@@ -15136,6 +15210,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                     test_cases.emplace_back(new test_mul_mat_hc_pre(t, 2048, 256));
                     test_cases.emplace_back(new test_mul_mat_hc_pre(t, 100, 1024));
                     test_cases.emplace_back(new test_mul_mat_hc_pre(t, 64, 96));
+                }
+                // the selector's pooled keys read in place from a quantized cache (and f16, gathered unless asked)
+                for (ggml_type t : { GGML_TYPE_Q4_1, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_F16 }) {
+                    test_cases.emplace_back(new test_lightning_indexer_rows(4, 1088, 4352, 1, t));
+                    test_cases.emplace_back(new test_lightning_indexer_rows(4, 37, 200, 3, t));
                 }
                 for (ggml_type t : { GGML_TYPE_BF16, GGML_TYPE_Q8_0 }) {
                     test_cases.emplace_back(new test_mul_mat_scale_silu(t, 8192, 260, 256));

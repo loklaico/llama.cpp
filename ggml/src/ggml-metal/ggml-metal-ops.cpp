@@ -102,10 +102,19 @@ struct ggml_metal_op {
         ggml_metal_fusion_info_count_fusion(finfo, fusion);
     }
 
+    const ggml_cgraph * graph() const {
+        return gf;
+    }
+
     ggml_metal_device_t  dev;
     ggml_metal_library_t lib;
     ggml_metal_encoder_t enc;
     ggml_mem_ranges_t    mem_ranges;
+
+    // GET_ROWS nodes whose rows a LIGHTNING_INDEXER of this encoder reads in place (ggml_metal_li_rows_src), found on
+    // the first GET_ROWS
+    std::vector<const ggml_tensor *> li_rows_gr;
+    bool li_rows_scanned = false;
 
     // shared fusion debugging context
     ggml_metal_fusion_info * finfo;
@@ -185,6 +194,86 @@ static bool ggml_metal_op_concurrency_add(ggml_metal_op_t ctx, const ggml_tensor
     return ggml_mem_ranges_add(ctx->mem_ranges, node);
 }
 
+static int32_t ggml_metal_tensor_use_count(const ggml_cgraph * gf, const ggml_tensor * t) {
+    if (gf->use_counts == nullptr || gf->visited_hash_set.size == 0) {
+        return -1;
+    }
+    const size_t h = ggml_hash_find(&gf->visited_hash_set, t);
+    if (h == GGML_HASHSET_FULL || !ggml_bitset_get(gf->visited_hash_set.used, h)) {
+        return -1;
+    }
+    return gf->use_counts[h];
+}
+
+// a LIGHTNING_INDEXER whose keys are a RESHAPE of a GET_ROWS from a quantized cache view (Qwen 4's selector: the pooled
+// keys of a 4-bit cache), the gathered rows used by nothing else: the indexer reads the rows in place through the row
+// ids (the dequantized values it stages are the same) and the GET_ROWS is not encoded. Returns the GET_ROWS node.
+// GGML_METAL_LI_ROWS_DISABLE=1: gather first, as before; GGML_METAL_LI_ROWS_F16=1: also for an f16 cache
+static const ggml_tensor * ggml_metal_li_rows_src(const ggml_cgraph * gf, const ggml_tensor * li) {
+    static const bool off = getenv("GGML_METAL_LI_ROWS_DISABLE") != nullptr;
+    static const bool f16 = getenv("GGML_METAL_LI_ROWS_F16")     != nullptr;
+    if (off || li->op != GGML_OP_LIGHTNING_INDEXER) {
+        return nullptr;
+    }
+
+    const ggml_tensor * k  = li->src[1];
+    const ggml_tensor * gr = k ? k->src[0] : nullptr;
+    if (k->op != GGML_OP_RESHAPE || gr == nullptr || gr->op != GGML_OP_GET_ROWS || k->view_src != gr) {
+        return nullptr;
+    }
+
+    const ggml_tensor * src = gr->src[0];
+    const ggml_tensor * ids = gr->src[1];
+
+    switch (src->type) {
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_Q8_0:
+            break;
+        case GGML_TYPE_F16:
+            if (!f16) {
+                return nullptr;
+            }
+            break;
+        default:
+            return nullptr;
+    }
+
+    if (gr->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 || !ggml_is_contiguous(ids) ||
+        ids->ne[1] != 1 || ids->ne[2] != 1 || ids->ne[3] != 1 ||
+        src->ne[0] != OP_LIGHTNING_INDEXER_DK || src->ne[2] != 1 || src->ne[3] != 1 ||
+        src->nb[0] != ggml_type_size(src->type) ||
+        gr->ne[0] != src->ne[0] || gr->ne[1] != ids->ne[0] || gr->ne[2] != 1 || gr->ne[3] != 1 ||
+        k->ne[0] != src->ne[0] || k->ne[1] != 1 || k->ne[2] != ids->ne[0] || k->ne[3] != 1 ||
+        li->src[0]->ne[3] != 1 || ((gr->flags | k->flags) & GGML_TENSOR_FLAG_OUTPUT)) {
+        return nullptr;
+    }
+
+    if (ggml_metal_tensor_use_count(gf, gr) != 1 || ggml_metal_tensor_use_count(gf, k) != 1) {
+        return nullptr;
+    }
+
+    return gr;
+}
+
+// a GET_ROWS whose rows an indexer later in this encoder reads in place: not encoded
+static bool ggml_metal_op_li_rows_skip(ggml_metal_op_t ctx, const ggml_tensor * gr) {
+    if (!ctx->li_rows_scanned) {
+        ctx->li_rows_scanned = true;
+        for (int i = 0; i < ctx->n_nodes(); ++i) {
+            const ggml_tensor * n = ctx->node(i);
+            if (n->op == GGML_OP_LIGHTNING_INDEXER && (n->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+                if (const ggml_tensor * g = ggml_metal_li_rows_src(ctx->graph(), n)) {
+                    ctx->li_rows_gr.push_back(g);
+                }
+            }
+        }
+    }
+    return std::find(ctx->li_rows_gr.begin(), ctx->li_rows_gr.end(), gr) != ctx->li_rows_gr.end();
+}
+
 static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
     struct ggml_tensor * node = ctx->node(idx);
 
@@ -220,6 +309,13 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
         return 1;
     }
 
+    if (node->op == GGML_OP_GET_ROWS && ggml_metal_op_li_rows_skip(ctx, node)) {
+        if (ctx->debug_graph > 0) {
+            GGML_LOG_DEBUG("%s: node[%5d] - %-12s %s\n", __func__, idx, ggml_op_name(node->op), "(read in place)");
+        }
+        return 1;
+    }
+
     int n_fuse = 1;
 
     // check if the current node can run concurrently with other nodes before it
@@ -236,6 +332,7 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
     // nodes, as for the other fusions)
     const ggml_tensor * group[GGML_METAL_FUSION_MAX];
     int n_group = 0;
+    bool li_rows = false;
 
     {
         bool is_concurrent = false;
@@ -257,6 +354,16 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
                     default:
                         break;
                 }
+            }
+        }
+
+        // an indexer reading its keys in place depends on what the GET_ROWS read (the cache rows, the ids)
+        if (ctx->mem_ranges && node->op == GGML_OP_LIGHTNING_INDEXER) {
+            if (const ggml_tensor * gr = ggml_metal_li_rows_src(ctx->graph(), node)) {
+                group[0] = gr;
+                group[1] = node;
+                n_group  = 2;
+                li_rows  = true;
             }
         }
 
@@ -575,7 +682,7 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
     // update the mem ranges in the encoding context
     if (n_group > 0) {
         // the group was checked as one kernel: the op encoders fuse every group the fusion table returns
-        GGML_ASSERT(n_fuse == n_group);
+        GGML_ASSERT(n_fuse == n_group || (li_rows && n_fuse == 1));
         ggml_mem_ranges_add_group(ctx->mem_ranges, group, n_group);
     } else {
         for (int i = 0; i < n_fuse; ++i) {
@@ -1545,6 +1652,10 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
 
     GGML_ASSERT(q->ne[0] == OP_LIGHTNING_INDEXER_DK);
 
+    // the keys read in place from the cache rows a GET_ROWS would gather (ggml_metal_li_rows_src)
+    const ggml_tensor * gr   = ggml_metal_li_rows_src(ctx->graph(), op);
+    const ggml_tensor * kmem = gr ? gr->src[0] : k;
+
     ggml_metal_kargs_lightning_indexer args = {
         /*.n_kv      =*/ (int32_t) k->ne[2],
         /*.n_batch   =*/ (int32_t) q->ne[2],
@@ -1554,25 +1665,26 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
         /*.nbq1      =*/ q->nb[1],
         /*.nbq2      =*/ q->nb[2],
         /*.nbq3      =*/ q->nb[3],
-        /*.nbk2      =*/ k->nb[2],
-        /*.nbk3      =*/ k->nb[3],
+        /*.nbk2      =*/ gr ? kmem->nb[1] : k->nb[2],
+        /*.nbk3      =*/ gr ? 0          : k->nb[3],
         /*.nbw1      =*/ w->nb[1],
         /*.nbw3      =*/ w->nb[3],
         /*.nbm1      =*/ m->nb[1],
         /*.nbm3      =*/ m->nb[3],
     };
 
-    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(q),  1);
-    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(k),  2);
-    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(w),  3);
-    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(m),  4);
-    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op), 5);
+    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(q),    1);
+    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(kmem), 2);
+    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(w),    3);
+    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(m),    4);
+    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op),   5);
+    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(gr ? gr->src[1] : op), 6);
 
     const int nsg   = OP_LIGHTNING_INDEXER_NSG;
     const int nkptg = OP_LIGHTNING_INDEXER_NKPSG*nsg;
     const int nbptg = OP_LIGHTNING_INDEXER_NBPTG;
 
-    auto pipeline = ggml_metal_library_get_pipeline_lightning_indexer(ctx->lib, op);
+    auto pipeline = ggml_metal_library_get_pipeline_lightning_indexer(ctx->lib, op, kmem->type, gr != nullptr);
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);
     ggml_metal_encoder_dispatch_threadgroups(enc,
