@@ -49,6 +49,7 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_SCALE_SILU,   // SCALE + VIEW (a leading part) + SILU: both results written
     GGML_METAL_FUSION_HC_POST,      // [ADD + VIEW +] SIGMOID + SCALE + DSV4_HC_POST (no comb, 4 streams)
     GGML_METAL_FUSION_NORM_MUL_SIG, // RMS_NORM + MUL + VIEW(s) + SIGMOID + MUL (a norm gated by sigmoid)
+    GGML_METAL_FUSION_GDN_GB,       // ADD + SOFTPLUS + MUL (the gate) + SIGMOID (beta) + GATED_DELTA_NET [+ CPY]
 } ggml_metal_fusion_id;
 
 struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp

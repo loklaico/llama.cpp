@@ -2278,7 +2278,39 @@ int ggml_metal_op_rwkv(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
+// the raw rows the delta net computes its gate and beta from (GGML_METAL_FUSION_GDN_GB)
+struct ggml_metal_gdn_gb {
+    const ggml_tensor * alpha; // [H, T, S]
+    const ggml_tensor * beta;  // [1, H, T, S]
+    const ggml_tensor * dt;    // [H]
+    const ggml_tensor * A;     // [H]
+};
+
+static int ggml_metal_op_gated_delta_net_impl(ggml_metal_op_t ctx, int idx, const ggml_metal_gdn_gb * gb, bool cache_fusion);
+
 int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
+    return ggml_metal_op_gated_delta_net_impl(ctx, idx, nullptr, true);
+}
+
+// ADD + SOFTPLUS + MUL + SIGMOID + GATED_DELTA_NET [+ CPY], from the ADD at idx
+static int ggml_metal_op_gdn_gb(ggml_metal_op_t ctx, int idx, int n_fuse) {
+    const ggml_tensor * ad = ctx->node(idx);
+    const ggml_tensor * ml = ctx->node(idx + 2);
+    const ggml_tensor * sg = ctx->node(idx + 3);
+
+    GGML_ASSERT(ad->op == GGML_OP_ADD && ml->op == GGML_OP_MUL && sg->op == GGML_OP_UNARY &&
+                ctx->node(idx + 4)->op == GGML_OP_GATED_DELTA_NET);
+
+    const ggml_metal_gdn_gb gb = { ad->src[0], sg->src[0], ad->src[1], ml->src[1] };
+
+    // the cache copy is fused when the table's group has it
+    const int n = 4 + ggml_metal_op_gated_delta_net_impl(ctx, idx + 4, &gb, n_fuse == 6);
+    GGML_ASSERT(n == n_fuse);
+
+    return n;
+}
+
+static int ggml_metal_op_gated_delta_net_impl(ggml_metal_op_t ctx, int idx, const ggml_metal_gdn_gb * gb, bool cache_fusion) {
     ggml_tensor * op = ctx->node(idx);
 
     ggml_metal_library_t lib = ctx->lib;
@@ -2296,7 +2328,7 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
     GGML_TENSOR_LOCALS( int32_t, ne,  op,         ne);
     GGML_TENSOR_LOCALS(uint64_t, nb,  op,         nb);
 
-    auto pipeline = ggml_metal_library_get_pipeline_gated_delta_net(lib, op);
+    auto pipeline = ggml_metal_library_get_pipeline_gated_delta_net_gb(lib, op, gb != nullptr);
 
     // when fused with the trailing cache cpy, the snapshots are written straight into the
     // recurrent cache and the cpy is skipped (see GGML_METAL_FUSION_GDN_CACHE)
@@ -2304,7 +2336,7 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
     uint64_t nb_out = 0;
     int n_fuse = 1;
 
-    if (use_fusion) {
+    if (use_fusion && cache_fusion) {
         int n = 1;
         const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
 
@@ -2379,6 +2411,10 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
         /*.nb81   =*/ pgb ? pgb->nb[1] : 0,
         /*.nb82   =*/ pgb ? pgb->nb[2] : 0,
         /*.nb83   =*/ pgb ? pgb->nb[3] : 0,
+        /*.gb_nb_ta =*/ gb ? gb->alpha->nb[1] : 0,
+        /*.gb_nb_sa =*/ gb ? gb->alpha->nb[2] : 0,
+        /*.gb_nb_tb =*/ gb ? gb->beta->nb[2]  : 0,
+        /*.gb_nb_sb =*/ gb ? gb->beta->nb[3]  : 0,
     };
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);
@@ -2386,8 +2422,8 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), ida++); // q
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), ida++); // k
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[2]), ida++); // v
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[3]), ida++); // gate
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[4]), ida++); // beta
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(gb ? gb->alpha : op->src[3]), ida++); // gate (or the alpha rows)
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(gb ? gb->beta  : op->src[4]), ida++); // beta (or the raw beta rows)
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[5]), ida++); // state
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         ida++); // dst (attn)
     ggml_metal_encoder_set_buffer  (enc, bid_out,                              ida++); // state_out
@@ -2395,6 +2431,8 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(pv  ? pv  : op->src[0]), ida++); // pend_v
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(pgb ? pgb : op->src[0]), ida++); // pend_gb
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(rep ? rep : op->src[0]), ida++); // n_rep
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(gb  ? gb->dt : op->src[0]), ida++); // dt bias
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(gb  ? gb->A  : op->src[0]), ida++); // A
 
     const int nsg = pipeline.nsg;
 
@@ -5213,6 +5251,12 @@ int ggml_metal_op_bin(ggml_metal_op_t ctx, int idx) {
         if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_HC_POST) {
             ctx->count_fusions(fusion);
             return ggml_metal_op_hc_post_fused(ctx, idx, n_fuse);
+        }
+
+        // the gate and beta of a delta net, computed in the delta-net kernel
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_GDN_GB) {
+            ctx->count_fusions(fusion);
+            return ggml_metal_op_gdn_gb(ctx, idx, n_fuse);
         }
     }
 

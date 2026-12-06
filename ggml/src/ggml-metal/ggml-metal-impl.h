@@ -1086,6 +1086,11 @@ typedef struct {
     uint64_t nb81;   // pend_gb
     uint64_t nb82;
     uint64_t nb83;
+    // FC_gated_delta_net_gb: the gate and beta from the raw rows (alpha, beta views): token and sequence strides
+    uint64_t gb_nb_ta;
+    uint64_t gb_nb_sa;
+    uint64_t gb_nb_tb;
+    uint64_t gb_nb_sb;
 } ggml_metal_kargs_gated_delta_net;
 
 typedef struct {
