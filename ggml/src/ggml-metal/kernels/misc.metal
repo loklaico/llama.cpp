@@ -891,6 +891,89 @@ kernel void kernel_dsv4_hc_post_fused_f32(
     }
 }
 
+// kernel_dsv4_hc_post_fused_f32, then the RMS norm of each new stream times the norm weights, as the next
+// hyper-connection mix starts (GGML_METAL_FUSION_HC_POST_NORM): a threadgroup per stream and token with the thread
+// count kernel_rms_norm_fuse_impl<float4, 2> gets, each thread taking the float4 columns that thread takes there, so
+// the sum of squares is formed in the same order; the post values are computed as in kernel_dsv4_hc_post_fused_f32 and
+// written, then read back by the same thread for the norm (as the norm kernel reads them)
+kernel void kernel_dsv4_hc_post_norm_f32(
+        constant ggml_metal_kargs_dsv4_hc_post_norm & args,
+        device const char * x,
+        device const char * y,
+        device const char * residual,
+        device const char * inj,
+        device       char * dst,
+        device const char * w,
+        device       char * dn,
+        threadgroup float * shmem_f32 [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    if (sgitg == 0) {
+        shmem_f32[tiisg] = 0.0f;
+    }
+
+    const int is = tgpig.x; // stream
+    const int it = tgpig.y; // token
+
+    device const float * ip = (device const float *) (inj + it*args.f.post.nb_p1);
+    const float4 iv = float4(ip[0], ip[1], ip[2], ip[3]);
+    const float4 sg = 1 / (1 + exp(-iv));
+    const float4 pw = args.f.p_scale * sg + args.f.p_bias;
+
+    const int ne00_t = args.f.post.n_embd/4;
+
+    device       char * dst_s = dst + is*args.f.post.nb_d1 + it*args.f.post.nb_d2;
+    device const char * res_s = residual + is*args.f.post.nb_r1 + it*args.f.post.nb_r2;
+
+    for (int i00 = tpitg.x; i00 < ne00_t; i00 += ntg.x) {
+        FOR_UNROLL (short j = 0; j < 4; ++j) {
+            const int i0 = 4*i00 + j;
+
+            float xv = *(device const float *) (x + i0*args.f.post.nb_x0 + it*args.f.post.nb_x1);
+            if (FC_hc_post_add) {
+                xv = xv + *(device const float *) (y + i0*args.f.nb_y0 + it*args.f.nb_y1);
+            }
+
+            const float rv = *(device const float *) (res_s + i0*args.f.post.nb_r0);
+            *(device float *) (dst_s + i0*args.f.post.nb_d0) = xv*pw[is] + rv;
+        }
+    }
+
+    // the norm (kernel_rms_norm_fuse_impl<float4, 2>): each thread reads back the columns it wrote
+    device const float4 * xr = (device const float4 *) dst_s;
+
+    float sumf = 0.0f;
+
+    for (int i00 = tpitg.x; i00 < ne00_t; i00 += ntg.x) {
+        sumf += dot(xr[i00], xr[i00]);
+    }
+    sumf = simd_sum(sumf);
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tiisg == 0) {
+        shmem_f32[sgitg] = sumf;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    sumf = shmem_f32[tiisg];
+    sumf = simd_sum(sumf);
+
+    const float mean  = sumf/args.f.post.n_embd;
+    const float scale = 1.0f/sqrt(mean + args.eps);
+
+    device const float4 * f0 = (device const float4 *) (w + is*args.nb_w1);
+    device       float4 * yn = (device       float4 *) (dn + is*args.nb_n1 + it*args.nb_n2);
+
+    for (int i00 = tpitg.x; i00 < ne00_t; i00 += ntg.x) {
+        yn[i00] = (xr[i00]*scale)*f0[i00];
+    }
+}
+
 kernel void kernel_dsv4_hc_post_f32(
         constant ggml_metal_kargs_dsv4_hc_post & args,
         device const char * x,
