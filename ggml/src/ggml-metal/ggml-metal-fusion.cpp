@@ -1472,9 +1472,70 @@ static bool ggml_metal_fusion_check_mul_mat_scale_silu(
     return ggml_metal_fusion_scale_silu_ok(gf, node_idxs[idx + 1], true) && node_idxs[idx] == node_idxs[idx + 1] - 1;
 }
 
+// MUL_MAT (bf16 or q8_0 rows times one F32 vector: Qwen 4's hc_gate) -> RESHAPE to [n_embd, 4] -> DSV4_HC_PRE gated by it:
+// the mat-vec kernel computes the 4 stream rows of a column per threadgroup and the pre value in its epilogue
+// (GGML_METAL_FUSION_HC_PRE_DISABLE=1 or GGML_METAL_FUSION_HC_DISABLE=1: two kernels, as before)
+static bool ggml_metal_fusion_check_mul_mat_hc_pre(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(mode);
+
+    static const bool disabled = getenv("GGML_METAL_FUSION_HC_DISABLE") != nullptr || getenv("GGML_METAL_FUSION_HC_PRE_DISABLE") != nullptr;
+    if (disabled) {
+        return false;
+    }
+
+    const std::vector<ggml_op> & ops_all = fusion->ops_all;
+
+    const int raw_start = node_idxs[idx];
+    const int raw_end   = node_idxs[idx + 1];
+    if (raw_end - raw_start + 1 != (int) ops_all.size()) {
+        return false;
+    }
+
+    const ggml_tensor * mm = nodes[0];
+    const ggml_tensor * hp = nodes[1];
+    const ggml_tensor * rs = gf->nodes[raw_start + 1];
+
+    if (gf->nodes[raw_start] != mm || gf->nodes[raw_end] != hp || rs->op != GGML_OP_RESHAPE || rs->src[0] != mm ||
+        hp->src[1] != rs || ggml_get_op_params_i32(hp, 1) == 0) {
+        return false;
+    }
+
+    const ggml_tensor * x = hp->src[0];
+    const ggml_tensor * a = mm->src[0];
+    const ggml_tensor * b = mm->src[1];
+
+    const int64_t n_embd = x->ne[0];
+
+    if (x->type != GGML_TYPE_F32 || hp->type != GGML_TYPE_F32 || x->ne[1] != 4 || x->ne[2] != 1 || x->ne[3] != 1 ||
+        mm->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32 || mm->ne[0] != 4*n_embd || mm->ne[1] != 1 ||
+        mm->ne[2] != 1 || mm->ne[3] != 1 || !ggml_is_contiguous(mm) || !ggml_is_contiguous(b) ||
+        b->ne[1] != 1 || b->ne[2] != 1 || b->ne[3] != 1 || a->ne[2] != 1 || a->ne[3] != 1 ||
+        (a->type != GGML_TYPE_Q8_0 && !(a->type == GGML_TYPE_BF16 && a->ne[0] % 32 == 0)) ||
+        ggml_get_src_scale(mm, 0) != nullptr || ggml_get_op_params_i32(mm, 1) == GGML_HINT_SRC0_IS_HADAMARD ||
+        rs->ne[0] != n_embd || rs->ne[1] != 4 || rs->ne[2] != 1) {
+        return false;
+    }
+
+    // the routing the mul_mat encoder takes for it: the plain mat-vec kernel
+    if (ggml_metal_op_mul_mat_use_mma(mm)) {
+        return false;
+    }
+
+    int raw_idxs[3] = { raw_start, raw_start + 1, raw_end };
+    int outputs[1]  = { raw_end };
+    return ggml_can_fuse_subgraph_ext(gf, raw_idxs, 3, ops_all.data(), outputs, 1);
+}
+
 // ---- patterns ------------------------------------------------------------
 
 static const std::vector<ggml_op> ops_norm_mul         = { GGML_OP_NORM, GGML_OP_MUL };
+static const std::vector<ggml_op> ops_mul_mat_hc_pre   = { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_PRE };
 static const std::vector<ggml_op> ops_norm_mul_add     = { GGML_OP_NORM, GGML_OP_MUL, GGML_OP_ADD };
 static const std::vector<ggml_op> ops_norm_scale       = { GGML_OP_NORM, GGML_OP_SCALE };
 static const std::vector<ggml_op> ops_rms_norm_mul     = { GGML_OP_RMS_NORM, GGML_OP_MUL };
@@ -1617,6 +1678,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_HC_POST,        ops_sig_scale_hc_post,       {}, true, ggml_metal_fusion_check_hc_post },
     { GGML_METAL_FUSION_HC_POST_NORM,   ops_add_v_sig_scale_hc_post_norm, {}, true, ggml_metal_fusion_check_hc_post_norm },
     { GGML_METAL_FUSION_HC_POST_NORM,   ops_sig_scale_hc_post_norm,       {}, true, ggml_metal_fusion_check_hc_post_norm },
+    { GGML_METAL_FUSION_MUL_MAT_HC_PRE, ops_mul_mat_hc_pre,               {}, true, ggml_metal_fusion_check_mul_mat_hc_pre },
     { GGML_METAL_FUSION_AFFINE_MUL_MAT_SET_ROWS, ops_sub_mul_mul_mat_zero_set_rows, {}, true, ggml_metal_fusion_check_mul_mat_q4_1_store },
     { GGML_METAL_FUSION_AFFINE_MUL_MAT_SET_ROWS, ops_mul_mul_mat_v_set_rows,        {}, true, ggml_metal_fusion_check_mul_mat_q4_1_store },
     { GGML_METAL_FUSION_AFFINE_MUL_MAT_SET_ROWS, ops_mul_mul_mat_set_rows,          {}, true, ggml_metal_fusion_check_mul_mat_q4_1_store },
