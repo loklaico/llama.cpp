@@ -849,6 +849,48 @@ kernel void kernel_dsv4_hc_post_nocomb_f32(
     }
 }
 
+// kernel_dsv4_hc_post_nocomb_f32 with its inputs from the ops before it (GGML_METAL_FUSION_HC_POST): FC_hc_post_add:
+// the block output is x + y (ADD); the post weights are p_scale*sigmoid(inj) + p_bias (SIGMOID and SCALE), computed
+// as float4 as the separate kernels compute a 4-value row
+constant bool FC_hc_post_add [[function_constant(FC_DSV4_HC + 1)]];
+
+kernel void kernel_dsv4_hc_post_fused_f32(
+        constant ggml_metal_kargs_dsv4_hc_post_fused & args,
+        device const char * x,
+        device const char * y,
+        device const char * residual,
+        device const char * inj,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    constexpr ushort hc = 4;
+
+    const int it = tgpig.y;
+    const int i0 = ((int) tgpig.x*ntg.y + sgitg)*32 + tiisg;
+
+    device const float * ip = (device const float *) (inj + it*args.post.nb_p1);
+    const float4 iv = float4(ip[0], ip[1], ip[2], ip[3]);
+    const float4 sg = 1 / (1 + exp(-iv));
+    const float4 pw = args.p_scale * sg + args.p_bias;
+
+    if (i0 >= args.post.n_embd) {
+        return;
+    }
+
+    float xv = *(device const float *) (x + i0*args.post.nb_x0 + it*args.post.nb_x1);
+    if (FC_hc_post_add) {
+        xv = xv + *(device const float *) (y + i0*args.nb_y0 + it*args.nb_y1);
+    }
+
+    device const char * rb = residual + i0*args.post.nb_r0 + it*args.post.nb_r2;
+    FOR_UNROLL (ushort idst = 0; idst < hc; ++idst) {
+        const float rv = *(device const float *) (rb + idst*args.post.nb_r1);
+        *(device float *) (dst + i0*args.post.nb_d0 + idst*args.post.nb_d1 + it*args.post.nb_d2) = xv*pw[idst] + rv;
+    }
+}
+
 kernel void kernel_dsv4_hc_post_f32(
         constant ggml_metal_kargs_dsv4_hc_post & args,
         device const char * x,
