@@ -10258,11 +10258,13 @@ struct test_hc_post_fused : public test_case {
     const int64_t n_embd;
     const int64_t n_tokens;
     const bool    has_add;
+    const bool    with_norm; // the next mix's norm of the new streams, times [n_embd, 4] weights (one more kernel part)
 
-    test_hc_post_fused(int64_t n_embd, int64_t n_tokens, bool has_add) : n_embd(n_embd), n_tokens(n_tokens), has_add(has_add) {}
+    test_hc_post_fused(int64_t n_embd, int64_t n_tokens, bool has_add, bool with_norm = false)
+        : n_embd(n_embd), n_tokens(n_tokens), has_add(has_add), with_norm(with_norm) {}
 
     std::string vars() override {
-        return VARS_TO_STR3(n_embd, n_tokens, has_add);
+        return VARS_TO_STR4(n_embd, n_tokens, has_add, with_norm);
     }
 
     std::string op_desc(ggml_tensor * t) override {
@@ -10284,6 +10286,12 @@ struct test_hc_post_fused : public test_case {
         ggml_tensor * inj = ggml_view_2d(ctx, lo, 4, n_tokens, lo->nb[1], 256*sizeof(float));
         ggml_tensor * w   = ggml_scale(ctx, ggml_sigmoid(ctx, inj), 2.0f);
         ggml_tensor * out = ggml_dsv4_hc_post(ctx, x, res, w, nullptr);
+        if (with_norm) {
+            // both the streams (the next residual) and their norm are used
+            ggml_tensor * wn = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, 4);
+            ggml_tensor * xn = ggml_mul(ctx, ggml_rms_norm(ctx, out, 1e-6f), wn);
+            out = ggml_add(ctx, xn, out);
+        }
         ggml_set_name(out, "out");
         return out;
     }
@@ -15186,6 +15194,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                     test_cases.emplace_back(new test_hc_post_fused(2048, 1, add));
                     test_cases.emplace_back(new test_hc_post_fused(2048, 3, add));
                     test_cases.emplace_back(new test_hc_post_fused(100, 2, add));
+                    for (int64_t ne : { 2048, 1024, 100 }) {
+                        test_cases.emplace_back(new test_hc_post_fused(ne, 1, add, true));
+                        test_cases.emplace_back(new test_hc_post_fused(ne, 3, add, true));
+                    }
                 }
                 for (q4_1_xform_mode m : { Q4_1_XFORM_KEY, Q4_1_XFORM_POOLED, Q4_1_XFORM_READ, Q4_1_XFORM_HEADS }) {
                     for (int64_t n : { 1, 4, 7 }) {
