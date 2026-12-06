@@ -842,6 +842,127 @@ kernel void kernel_mul_mv_ext_f32_f32_aff(
     }
 }
 
+// a small dense F32 matrix (d x d, d a multiple of 128 up to 512) times a few vectors with a scale (FC_mul_mv_aff 1) or
+// a shift and a scale (2) in front, the results quantized to q4_1 and stored into the rows given by an index, each
+// vector's d results followed by nzero blocks of zeros: the store of a learned cache transform's output (Qwen 4's
+// selector: the key | zero pooled slot of a token, and the pooled key into its slot).
+// a threadgroup makes one block of 32 results for up to 4 vectors: 4 simdgroups take 8 rows of the matrix each, the
+// lanes split a row (coalesced float4 reads, each row read once for all the vectors) and simd_sum the parts; then one
+// simdgroup per vector quantizes the block as quantize_q4_1 does it (minimum and maximum over the simdgroup).
+// the sums run in another order than the separate MUL_MAT kernel, so the results differ from it by rounding
+// grid: (d/32 + nzero, ceil(n_vec/4)), threads: 4 x 32, threadgroup memory: 4 x 32 floats
+template<typename TI>
+kernel void kernel_mul_mv_aff_set_rows_q4_1(
+        constant ggml_metal_kargs_mul_mv_aff_set_rows & args,
+        device const char * src0,
+        device const char * x,
+        device const char * aff_s,
+        device const char * aff_mu,
+        device const char * idx,
+        device       char * dst,
+        threadgroup float * shmem [[threadgroup(0)]],
+        uint2   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]]) {
+#pragma METAL fp math_mode(safe)
+    constexpr short NV = 4;
+
+    const int ib  = tgpig.x;
+    const int iv0 = tgpig.y*NV;
+    const int nvt = min((int) NV, args.n_vec - iv0);
+    const int nk4 = args.d/128; // float4 per lane and row
+
+    if (ib < args.d/32) {
+        // the lane's part of the (shifted and) scaled vectors
+        float4 y[NV][4];
+        for (short v = 0; v < NV; ++v) {
+            for (short j = 0; j < 4; ++j) {
+                y[v][j] = 0.0f;
+            }
+            if (v >= nvt) {
+                continue;
+            }
+            const int iv = iv0 + v;
+            const int is = iv%args.ns1;
+            device const float4 * x4 = (device const float4 *) (x + iv*args.nbx1);
+            device const float4 * s4 = (device const float4 *) (aff_s  + is*args.d*sizeof(float));
+            device const float4 * m4 = (device const float4 *) (aff_mu + is*args.d*sizeof(float));
+            for (short j = 0; j < 4; ++j) {
+                if (j >= nk4) {
+                    break;
+                }
+                const int k4 = tiisg + 32*j;
+                float4 t = x4[k4];
+                if (FC_mul_mv_aff == 2) {
+                    t = t - m4[k4];
+                }
+                y[v][j] = t*s4[k4];
+            }
+        }
+
+        for (short jr = 0; jr < 8; ++jr) {
+            const int r = 32*ib + 8*sgitg + jr;
+
+            device const float4 * r4 = (device const float4 *) (src0 + r*args.nb01);
+
+            float sum[NV] = { 0.0f };
+            for (short j = 0; j < 4; ++j) {
+                if (j >= nk4) {
+                    break;
+                }
+                const float4 rv = r4[tiisg + 32*j];
+                for (short v = 0; v < NV; ++v) {
+                    sum[v] += dot(rv, y[v][j]);
+                }
+            }
+            for (short v = 0; v < NV; ++v) {
+                const float t = simd_sum(sum[v]);
+                if (tiisg == 0) {
+                    shmem[32*v + 8*sgitg + jr] = t;
+                }
+            }
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sgitg >= nvt) {
+        return;
+    }
+
+    const int iv = iv0 + sgitg;
+
+    const int64_t i1 = ((device const TI *) idx)[iv];
+
+    device block_q4_1 & b = ((device block_q4_1 *) (dst + i1*args.nbd1))[ib];
+
+    const float v = ib < args.d/32 ? shmem[32*sgitg + tiisg] : 0.0f;
+
+    const float min = simd_min(v);
+    const float max = simd_max(v);
+
+    const float d  = (max - min) / ((1 << 4) - 1);
+    const float id = d ? 1.0f/d : 0.0f;
+
+    const float   xq = (v - min)*id;
+    const uint8_t xi = MIN(15, (int8_t)(xq + 0.5f));
+
+    const uint xh = simd_shuffle_down((uint) xi, 16);
+
+    if (tiisg == 0) {
+        b.d = d;
+        b.m = min;
+    }
+    if (tiisg < QK4_1/2) {
+        b.qs[tiisg] = xi | (uint8_t) (xh << 4);
+    }
+}
+
+typedef decltype(kernel_mul_mv_aff_set_rows_q4_1<int64_t>) mul_mv_aff_set_rows_q4_1_t;
+
+template [[host_name("kernel_mul_mv_aff_set_rows_q4_1_i64")]] kernel mul_mv_aff_set_rows_q4_1_t kernel_mul_mv_aff_set_rows_q4_1<int64_t>;
+template [[host_name("kernel_mul_mv_aff_set_rows_q4_1_i32")]] kernel mul_mv_aff_set_rows_q4_1_t kernel_mul_mv_aff_set_rows_q4_1<int32_t>;
+
 typedef decltype(kernel_mul_mv_ext_f32_f32_aff<2>) mul_mv_ext_f32_f32_aff_t;
 
 template [[host_name("kernel_mul_mv_ext_f32_f32_aff_r1_2")]] kernel mul_mv_ext_f32_f32_aff_t kernel_mul_mv_ext_f32_f32_aff<2>;

@@ -44,6 +44,12 @@ bool ggml_mem_ranges_add(ggml_mem_ranges_t mrs, const struct ggml_tensor * tenso
 // - new dst range overlaps with any existing range (src or dst)
 bool ggml_mem_ranges_check(ggml_mem_ranges_t mrs, const struct ggml_tensor * tensor);
 
+// the same for a fused group of n nodes whose kernel writes only the last node: the sources that the group does not
+// produce itself are read, the last node is written; the intermediate nodes are never written, so their memory (which
+// the allocator may share with other dead tensors) does not count
+bool ggml_mem_ranges_add_group  (ggml_mem_ranges_t mrs, const struct ggml_tensor * const * nodes, int n);
+bool ggml_mem_ranges_check_group(ggml_mem_ranges_t mrs, const struct ggml_tensor * const * nodes, int n);
+
 // reorder the nodes in the graph to improve concurrency, while respecting the fusions of a device with props
 //
 // note: this implementation is generic and not specific to metal
