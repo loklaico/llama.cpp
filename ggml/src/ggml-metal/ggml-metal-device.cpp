@@ -1163,6 +1163,15 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_epi(ggml_
                     nsg = std::min(4, (ne00 + 127) / 128);
                     nr0 = 2;
                     nr1 = 1;
+
+                    // kernel_mul_mv_t_t(_4)_impl: a simdgroup takes 16 blocks of 32 (512 columns) a step, so rows of up to
+                    // 512 columns use 1 simdgroup, up to 1024 2, ...; the others idle and add zeros to the cross-simdgroup
+                    // sum: run only the ones with blocks (no tail columns, so outputs bit-identical; GGML_METAL_MV_NSG_FULL=1:
+                    // as before)
+                    static const bool nsg_full = getenv("GGML_METAL_MV_NSG_FULL") != nullptr;
+                    if (!nsg_full && ne00 % 32 == 0) {
+                        nsg = std::max(1, std::min(nsg, (ne00 + 511) / 512));
+                    }
                     smem = 32*sizeof(float)*nr0;
                     suffix = ne00 % 4 == 0 ? "_4" : "";
                 }
@@ -1202,6 +1211,14 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_epi(ggml_
                 nsg = N_SG_Q8_0;
                 nr0 = N_R0_Q8_0;
                 smem = 32*sizeof(float)*N_R0_Q8_0;
+
+                // a simdgroup takes 8 blocks a step: short rows (256 wide: 1 simdgroup, 512: 2) leave the others idle,
+                // contributing zeros to the cross-simdgroup sum; run only the ones with blocks (outputs bit-identical,
+                // GGML_METAL_MV_NSG_FULL=1: always N_SG_Q8_0)
+                static const bool nsg_full = getenv("GGML_METAL_MV_NSG_FULL") != nullptr;
+                if (!nsg_full) {
+                    nsg = std::max(1, std::min(N_SG_Q8_0, (ne00/32 + 7)/8));
+                }
             } break;
         case GGML_TYPE_MXFP4:
             {
