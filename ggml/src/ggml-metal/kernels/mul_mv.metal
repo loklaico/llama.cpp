@@ -216,6 +216,39 @@ constant short FC_mul_mv_r3    [[function_constant(FC_MUL_MV + 4)]];
 constant bool  FC_mul_mv_split [[function_constant(FC_MUL_MV + 5)]];
 constant short FC_mul_mv_aff   [[function_constant(FC_MUL_MV + 6)]];
 constant bool  FC_mul_mv_aff_bc [[function_constant(FC_MUL_MV + 7)]];
+constant bool  FC_mul_mv_epi_   [[function_constant(FC_MUL_MV + 8)]];
+// SCALE, then SILU of the leading rows into a second tensor, after the product (GGML_METAL_FUSION_MUL_MAT_SCALE_SILU)
+constant bool  FC_mul_mv_epi = is_function_constant_defined(FC_mul_mv_epi_) && FC_mul_mv_epi_;
+
+// the epilogue of FC_mul_mv_epi: the thread that wrote a row's result in helper_mv_reduce_and_write rewrites it as
+// the SCALE kernel computes it and stores its SILU (the SILU kernel's operation) for the rows below epi_n2
+static inline void helper_mv_epi(
+        constant ggml_metal_kargs_mul_mv & args,
+        device char * dst,
+        device char * dst2,
+        int nr0,
+        uint3  tgpig,
+        ushort tiisg,
+        ushort sgitg) {
+    if (!FC_mul_mv_epi || tiisg != 0 || sgitg != 0) {
+        return;
+    }
+
+    const int r0 = tgpig.x*nr0;
+    const int r1 = tgpig.y;
+    const int im = tgpig.z;
+
+    device float * d  = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
+    device float * d2 = (device float *) dst2 + (uint64_t)(im*args.ne1 + r1)*args.epi_n2;
+
+    for (int row = 0; row < nr0 && r0 + row < args.ne01; ++row) {
+        const float y = args.epi_scale * d[r0 + row] + args.epi_bias;
+        d[r0 + row] = y;
+        if (r0 + row < args.epi_n2) {
+            d2[r0 + row] = y / (1 + exp(-y));
+        }
+    }
+}
 
 template<typename block_q_type, short NR0, typename args_t>
 void mul_vec_q_n_f32_impl(
@@ -592,11 +625,13 @@ kernel void kernel_mul_mv_q8_0_f32(
         device const char * src0,
         device const char * src1,
         device       char * dst,
+        device       char * dst2 [[buffer(4)]],
         threadgroup  char * shmem [[threadgroup(0)]],
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiisg[[thread_index_in_simdgroup]],
         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
     kernel_mul_mv_q8_0_f32_impl<N_R0_Q8_0, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
+    helper_mv_epi(args, dst, dst2, N_R0_Q8_0, tgpig, tiisg, sgitg);
 }
 
 // mat-vec kernel processing in chunks of float4
@@ -1430,11 +1465,13 @@ kernel void kernel_mul_mv_t_t_4(
         device const char * src0,
         device const char * src1,
         device       char * dst,
+        device       char * dst2 [[buffer(4)]],
         threadgroup  char * shmem [[threadgroup(0)]],
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiisg[[thread_index_in_simdgroup]],
         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
     kernel_mul_mv_t_t_4_disp<T0, T1, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
+    helper_mv_epi(args, dst, dst2, args.nr0, tgpig, tiisg, sgitg);
 }
 
 typedef decltype(kernel_mul_mv_t_t_4<half, half>) mul_mv_t_t_4;
