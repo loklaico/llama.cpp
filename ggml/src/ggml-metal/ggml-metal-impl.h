@@ -1471,6 +1471,16 @@ typedef struct {
     float    p_bias;
 } ggml_metal_kargs_dsv4_hc_post_fused;
 
+// kernel_dsv4_hc_post_fused_f32 followed by the RMS norm of each new stream times the norm weights
+// (kernel_dsv4_hc_post_norm_f32): eps, the weights' stream stride, the normed output's stream and token strides
+typedef struct {
+    ggml_metal_kargs_dsv4_hc_post_fused f;
+    float    eps;
+    uint64_t nb_w1;
+    uint64_t nb_n1;
+    uint64_t nb_n2;
+} ggml_metal_kargs_dsv4_hc_post_norm;
+
 typedef struct {
     int32_t  ne00;
     int32_t  ne01;

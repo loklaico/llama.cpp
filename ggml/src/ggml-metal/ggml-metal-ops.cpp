@@ -910,7 +910,10 @@ int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
         }
     }
     if (ctx->node(idx)->op == GGML_OP_UNARY) {
-        const int n_fuse = ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_HC_POST);
+        int n_fuse = ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_HC_POST_NORM);
+        if (n_fuse == 1) {
+            n_fuse = ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_HC_POST);
+        }
         if (n_fuse > 1) {
             return ggml_metal_op_hc_post_fused(ctx, idx, n_fuse);
         }
@@ -1838,13 +1841,18 @@ static int ggml_metal_op_hc_post_fused(ggml_metal_op_t ctx, int idx, int n_fuse)
     ggml_metal_encoder_t enc = ctx->enc;
 
     const ggml_tensor * first = ctx->node(idx);
-    const ggml_tensor * hp    = ctx->node(idx + n_fuse - 1);
+
+    // GGML_METAL_FUSION_HC_POST_NORM: RMS_NORM + MUL of the new streams after the post
+    const bool has_norm = n_fuse >= 3 && ctx->node(idx + n_fuse - 1)->op == GGML_OP_MUL &&
+                                         ctx->node(idx + n_fuse - 2)->op == GGML_OP_RMS_NORM;
+
+    const ggml_tensor * hp    = ctx->node(idx + n_fuse - 1 - (has_norm ? 2 : 0));
 
     const bool has_add = first->op == GGML_OP_ADD;
 
     const ggml_tensor * sg = nullptr;
     const ggml_tensor * sc = hp->src[2];
-    for (int i = 0; i < n_fuse; ++i) {
+    for (int i = 0; i < n_fuse - (has_norm ? 2 : 0); ++i) {
         if (ctx->node(idx + i)->op == GGML_OP_UNARY) {
             sg = ctx->node(idx + i);
         }
@@ -1879,6 +1887,60 @@ static int ggml_metal_op_hc_post_fused(ggml_metal_op_t ctx, int idx, int n_fuse)
         /*.p_scale =*/ ggml_get_op_params_f32(sc, 0),
         /*.p_bias  =*/ ggml_get_op_params_f32(sc, 1),
     };
+
+    if (has_norm) {
+        const ggml_tensor * rn = ctx->node(idx + n_fuse - 2);
+        const ggml_tensor * ml = ctx->node(idx + n_fuse - 1);
+        const ggml_tensor * wn = ml->src[1];
+
+        ggml_metal_kargs_dsv4_hc_post_norm nargs = {
+            /*.f     =*/ args,
+            /*.eps   =*/ ggml_get_op_params_f32(rn, 0),
+            /*.nb_w1 =*/ wn->nb[1],
+            /*.nb_n1 =*/ ml->nb[1],
+            /*.nb_n2 =*/ ml->nb[2],
+        };
+
+        char name[256];
+        snprintf(name, 256, "kernel_dsv4_hc_post_norm_f32_add=%d", has_add);
+
+        auto pipeline = ggml_metal_library_get_pipeline(lib, name);
+        if (!pipeline.pipeline) {
+            ggml_metal_cv_t cv = ggml_metal_cv_init();
+            ggml_metal_cv_set_bool(cv, has_add, FC_DSV4_HC + 1);
+            pipeline = ggml_metal_library_compile_pipeline(lib, "kernel_dsv4_hc_post_norm_f32", name, cv);
+            ggml_metal_cv_free(cv);
+        }
+
+        // the thread count the norm kernel gets for these rows (ggml_metal_op_norm), so that the sum of squares is
+        // formed in its order
+        const int ne00_t = (int) (hp->ne[0]/4);
+        auto pipeline_norm = ggml_metal_library_get_pipeline_norm(lib, rn, 2);
+        const int max_norm = ggml_metal_pipeline_max_theads_per_threadgroup(pipeline_norm);
+        int nth = 32;
+        while (nth < ne00_t && nth < max_norm) {
+            nth *= 2;
+        }
+        nth = std::min(nth, max_norm);
+        nth = std::min(nth, (ne00_t + 31)/32*32);
+        GGML_ASSERT(nth <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+
+        ggml_metal_encoder_set_pipeline(enc, pipeline);
+        ggml_metal_encoder_set_bytes   (enc, &nargs, sizeof(nargs), 0);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(x),   1);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(y),   2);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(res), 3);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(inj), 4);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(hp),  5);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(wn),  6);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(ml),  7);
+
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, 32*sizeof(float), 0);
+
+        ggml_metal_encoder_dispatch_threadgroups(enc, 4, args.post.n_tokens, 1, nth, 1, 1);
+
+        return n_fuse;
+    }
 
     char name[256];
     snprintf(name, 256, "kernel_dsv4_hc_post_fused_f32_add=%d", has_add);
@@ -5330,7 +5392,8 @@ int ggml_metal_op_bin(ggml_metal_op_t ctx, int idx) {
         }
 
         // the block output of a hyper-connection post, computed in the post kernel
-        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_HC_POST) {
+        if (fusion && (ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_HC_POST ||
+                       ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_HC_POST_NORM)) {
             ctx->count_fusions(fusion);
             return ggml_metal_op_hc_post_fused(ctx, idx, n_fuse);
         }
