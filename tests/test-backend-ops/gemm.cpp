@@ -1252,6 +1252,14 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         }
     }
 
+    // q8_0 mat-vec rows of fewer than 32 blocks: only the simdgroups that have blocks run
+    // and float rows of up to 512 columns a simdgroup
+    for (ggml_type t : { GGML_TYPE_Q8_0, GGML_TYPE_BF16, GGML_TYPE_F16, GGML_TYPE_F32 }) {
+        for (int64_t k : { 96, 256, 288, 512, 768, 1056 }) {
+            test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 1000, 1, k, {1, 1}, {1, 1}));
+        }
+    }
+
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 31, 509, 2051, {1, 1}, {1, 1}));
 
     // a few rows of a few columns against many rows, batched (the weighted sum over the depth states of Inkling 2)
