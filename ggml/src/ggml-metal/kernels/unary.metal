@@ -465,3 +465,25 @@ typedef decltype(kernel_geglu_quick<float>) kernel_geglu_quick_t;
 
 template [[host_name("kernel_geglu_quick_f32")]] kernel kernel_geglu_quick_t kernel_geglu_quick<float>;
 template [[host_name("kernel_geglu_quick_f16")]] kernel kernel_geglu_quick_t kernel_geglu_quick<half>;
+
+// SCALE, then SILU of the leading n_silu values of the result: both results, as kernel_unary_impl computes them with
+// float4 (GGML_METAL_FUSION_SCALE_SILU). grid: ceil(n/4/nth) x nth threads
+kernel void kernel_scale_silu_f32_4(
+        constant ggml_metal_kargs_scale_silu & args,
+        device const float4 * src,
+        device       float4 * dst_scale,
+        device       float4 * dst_silu,
+        uint   tpig[[thread_position_in_grid]]) {
+    if ((int) tpig >= args.n4) {
+        return;
+    }
+
+    const float4 x = src[tpig];
+    const float4 y = args.scale * x + args.bias;
+
+    dst_scale[tpig] = y;
+
+    if ((int) tpig < args.n4_silu) {
+        dst_silu[tpig] = y / (1 + exp(-y));
+    }
+}
