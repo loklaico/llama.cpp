@@ -15089,6 +15089,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 32, 8, false, 2048, nt, 512));
                     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 16, 4, false, 76, nt, 512));
                 }
+                // q8_0 mat-vec rows of fewer than 32 blocks: only the simdgroups that have blocks run
+                // and float rows of up to 512 columns a simdgroup
+                for (ggml_type t : { GGML_TYPE_Q8_0, GGML_TYPE_BF16, GGML_TYPE_F16, GGML_TYPE_F32 }) {
+                    for (int64_t k : { 96, 256, 288, 512, 768, 1056 }) {
+                        test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 1000, 1, k, {1, 1}, {1, 1}));
+                    }
+                }
                 for (ggml_type t : { GGML_TYPE_BF16, GGML_TYPE_Q8_0 }) {
                     test_cases.emplace_back(new test_mul_mat_scale_silu(t, 8192, 260, 256));
                     test_cases.emplace_back(new test_mul_mat_scale_silu(t, 1024, 36, 32));
