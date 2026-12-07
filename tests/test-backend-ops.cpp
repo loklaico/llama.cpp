@@ -16595,6 +16595,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    // prompt passes on the sparse path over a quantized KV: several query rows, each with its own list, also take the
+    // grouped kernel (Qwen 4: 16 query heads on 2 K/V heads of size 256, 2051 rows picked, 512-row passes)
+    for (ggml_type type_KV : { GGML_TYPE_Q4_1, GGML_TYPE_Q8_0, }) {
+        for (int64_t nb : { 2, 7, 64, 512, }) {
+            for (int64_t n_kv_max : { 257, 2051, }) {
+                test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 4096, nb, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV, {0, 1, 2, 3}, true, false, n_kv_max));
+            }
+        }
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {6, 1}, 4096, 33, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV, {0, 1, 2, 3}, true, false, 2051));
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 4096, 64, true, true,  0, 0, GGML_PREC_F32, type_KV, type_KV, {0, 1, 2, 3}, true, false, 2051));
+    }
     for (ggml_type type_KV : { GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_1, GGML_TYPE_Q4_0, }) {
         // with sinks, a logit softcap, permuted, two streams, the mask rows padded, one mask per head (vec kernel)
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 4096, 1, true, true,  0, 0,     GGML_PREC_F32, type_KV, type_KV, {0, 1, 2, 3}, true, false, 2051));
