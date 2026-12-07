@@ -669,6 +669,17 @@ extern "C" {
     // Returns the total size of all the tensors in the model in bytes
     LLAMA_API uint64_t llama_model_size(const struct llama_model * model);
 
+    // Start reading, in the background, what the model's next batch will need from storage: the rows of a table read
+    // on demand (Qwen 4's n-gram embeddings, lazy) for tokens[n_before..n_tokens), which follow tokens[0..n_before) in
+    // the sequence. Call it with the next batch's tokens while the current one runs on the GPU, so their rows are read
+    // during that batch instead of before the next. A hint only: it changes no result, and does nothing for a model
+    // without such a table. Returns at once; the next call, or freeing the model, waits for this one.
+    LLAMA_API void llama_model_prefetch_tokens(
+            const struct llama_model * model,
+               const llama_token * tokens,
+                         int32_t   n_tokens,
+                         int32_t   n_before);
+
     // Get the default chat template. Returns nullptr if not available
     // If name is NULL, returns the default chat template
     LLAMA_API const char * llama_model_chat_template(const struct llama_model * model, const char * name);

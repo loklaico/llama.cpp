@@ -1556,9 +1556,68 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
 }
 
 llama_model::~llama_model() {
+    // the read-ahead reads the table, which is freed with the model
+    if (ple_ahead_job.valid()) {
+        ple_ahead_job.wait();
+    }
     for (auto * lora : loras) {
         delete lora;
     }
+}
+
+void llama_model::prefetch_tokens(const llama_token * tokens, int32_t n_tokens, int32_t n_before) const {
+    const ggml_tensor * table = per_layer_tok_embd;
+    if (arch != LLM_ARCH_QWEN4EXP || table == nullptr || !can_prefetch.count(table) || tokens == nullptr ||
+        n_before < 0 || n_tokens <= n_before) {
+        return;
+    }
+
+    // the rows of each token after the first n_before, as llm_graph_input_qwen4exp_ple::set_input computes them:
+    // predecessors before tokens[0] are missing, so a caller passes at least ple_ngram_size - 1 tokens before
+    const int64_t n_prev  = hparams.ple_ngram_size - 1;
+    const int64_t n_heads = hparams.ple_n_heads;
+    std::vector<int32_t> rows((size_t) (n_tokens - n_before) * n_heads);
+    std::vector<llama_token> prev(n_prev);
+    for (int32_t i = n_before; i < n_tokens; ++i) {
+        for (int64_t s = 1; s <= n_prev; ++s) {
+            prev[n_prev - s] = i - s >= 0 ? tokens[i - s] : LLAMA_TOKEN_NULL;
+        }
+        llama_qwen4exp_ple_rows(hparams, tokens[i], prev.data(), &rows[(size_t) (i - n_before) * n_heads]);
+    }
+    std::sort(rows.begin(), rows.end());
+    rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
+
+    std::lock_guard<std::mutex> lock(ple_ahead_mutex);
+    if (ple_ahead_job.valid()) {
+        ple_ahead_job.wait();
+    }
+    ple_ahead_rows = rows;
+    ple_ahead_job  = std::async(std::launch::async, [table, rows = std::move(rows)]() {
+        llama_prefetch_rows(table, rows.data(), rows.size());
+    });
+}
+
+void llama_model::prefetch_ple_rows(const ggml_tensor * table, const std::vector<int32_t> & rows) const {
+    std::vector<int32_t> todo;
+    {
+        std::lock_guard<std::mutex> lock(ple_ahead_mutex);
+        if (ple_ahead_rows.empty()) {
+            todo = rows;
+        } else {
+            for (int32_t r : rows) {
+                if (!std::binary_search(ple_ahead_rows.begin(), ple_ahead_rows.end(), r)) {
+                    todo.push_back(r);
+                }
+            }
+            // a hint serves the batch after it only: by a later one its pages may be gone again
+            ple_ahead_rows.clear();
+        }
+    }
+    llama_prefetch_rows(table, todo.data(), todo.size());
+}
+
+void llama_model_prefetch_tokens(const llama_model * model, const llama_token * tokens, int32_t n_tokens, int32_t n_before) {
+    model->prefetch_tokens(tokens, n_tokens, n_before);
 }
 
 void llama_model_base::load_stats(llama_model_loader & ml) {

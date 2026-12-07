@@ -3176,13 +3176,19 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * inject,
                             int   il);
 
+        // q_rows: the rows whose attention output is used (null: all). The cache writes take every row; the query
+        // side (indexer scores, selection, attention) runs only on q_rows, and the result has q_rows' rows
         ggml_tensor * build_layer_attn(
               llm_graph_input_attn_kv * inp_attn,
   const llama_memory_hybrid_idx_context * mctx_hyb,
           llm_graph_input_kpool * inp_kpool,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
-                            int   il);
+                            int   il,
+                    ggml_tensor * q_rows = nullptr);
+
+        // the positions of the rows q_rows of the ubatch, n_pos_per_embd of them each, laid out as inp_pos
+        ggml_tensor * build_pos_rows(ggml_tensor * inp_pos, ggml_tensor * q_rows);
 
         // dense self-attention over the cells the QSA mask keeps
         ggml_tensor * build_attn_qsa(
@@ -3198,13 +3204,15 @@ struct llama_model_qwen4exp : public llama_model_base {
         // the QSA layers share one set of k-pool inputs, see llama_memory_hybrid_idx
         llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb);
 
-        // QSA: the additive mask [n_kv, n_tokens] of the top blocks and the tail
+        // QSA: the additive mask [n_kv, n_tokens] of the top blocks and the tail ([n_kv, n_q] for the rows q_rows;
+        // the selector keys of every row are written either way)
         ggml_tensor * build_qsa_sel(
   const llama_memory_hybrid_idx_context * mctx_hyb,
           llm_graph_input_kpool * inp_kpool,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
-                            int   il);
+                            int   il,
+                    ggml_tensor * q_rows = nullptr);
 
         ggml_tensor * build_layer_attn_linear(
              llm_graph_input_rs * inp,
