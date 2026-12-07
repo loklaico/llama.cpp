@@ -514,15 +514,17 @@ kernel void kernel_flash_attn_ext_vec_reduce(
 
     const uint64_t rid = tgpig;
 
-    // each thread of a simdgroup reduces NWG/32 workgroups (NWG is 32 or a multiple of it)
+    // each thread of a simdgroup reduces NWG/32 workgroups (NWG is 32 or a multiple of it), or with fewer than 32
+    // workgroups (the grouped decode kernel over many query rows) the first NWG threads one each, the others none
     constexpr short NWT_MAX = 8;
 
     const short nwt = max(NWG/32, 1);
     const short iwg = tiisg;
+    const bool  act = iwg < NWG;
 
     device const float  * ss    = (device const float  *) htmp + (uint64_t)args.nrows*DV*NWG;
 
-    float Mt = ss[rid*(2*NWG) + 2*iwg + 1];
+    float Mt = act ? ss[rid*(2*NWG) + 2*iwg + 1] : -FLT_MAX;
     for (short r = 1; r < nwt; ++r) {
         Mt = max(Mt, ss[rid*(2*NWG) + 2*(32*r + iwg) + 1]);
     }
@@ -532,8 +534,8 @@ kernel void kernel_flash_attn_ext_vec_reduce(
     float ms[NWT_MAX];
     float St = 0.0f;
     for (short r = 0; r < nwt; ++r) {
-        ms[r] = exp(ss[rid*(2*NWG) + 2*(32*r + iwg) + 1] - m);
-        St += ss[rid*(2*NWG) + 2*(32*r + iwg) + 0]*ms[r];
+        ms[r] = act ? exp(ss[rid*(2*NWG) + 2*(32*r + iwg) + 1] - m) : 0.0f;
+        St += act ? ss[rid*(2*NWG) + 2*(32*r + iwg) + 0]*ms[r] : 0.0f;
     }
 
     float S = simd_sum(St);
@@ -546,7 +548,7 @@ kernel void kernel_flash_attn_ext_vec_reduce(
 
     // the threadgroup has min(NWG, 32) simdgroups
     for (short i = sgitg; i < DV4; i += min(NWG, 32)) {
-        float4 vt = htmp4[i*NWG + iwg]*ms[0];
+        float4 vt = act ? htmp4[i*NWG + iwg]*ms[0] : float4(0.0f);
         for (short r = 1; r < nwt; ++r) {
             vt += htmp4[i*NWG + 32*r + iwg]*ms[r];
         }
