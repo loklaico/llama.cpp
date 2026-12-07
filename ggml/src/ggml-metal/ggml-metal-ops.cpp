@@ -4118,6 +4118,8 @@ bool ggml_metal_op_flash_attn_ext_use_vec(const ggml_tensor * op) {
 // for the type and the head size of this op. the caller checks the conditions on the mask, the K/V row lists
 // and the number of cache rows
 // GGML_METAL_FA_DEC_DISABLE=1 restores the previous kernel choice
+static bool ggml_metal_op_flash_attn_ext_dec_types(const ggml_tensor * op);
+
 static bool ggml_metal_op_flash_attn_ext_use_dec(const ggml_tensor * op) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
 
@@ -4131,6 +4133,11 @@ static bool ggml_metal_op_flash_attn_ext_use_dec(const ggml_tensor * op) {
         return false;
     }
 
+    return ggml_metal_op_flash_attn_ext_dec_types(op);
+}
+
+// the K/V types and head sizes kernel_flash_attn_ext_dec(g) is instantiated for
+static bool ggml_metal_op_flash_attn_ext_dec_types(const ggml_tensor * op) {
     switch (op->src[1]->type) {
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
@@ -4216,6 +4223,14 @@ static bool ggml_metal_op_flash_attn_ext_use_dec_sparse(const ggml_tensor * op) 
     static const bool disabled = getenv("GGML_METAL_FA_DEC_SPARSE_DISABLE") != nullptr;
     if (disabled) {
         return false;
+    }
+
+    // several query rows (a prompt pass): each row has its own list, so the kernel takes them as it takes one, and the
+    // query heads of a K/V head share each dequantized row (the vec kernel dequantizes it once per query head)
+    // GGML_METAL_FA_DEC_SPARSE_BATCH_DISABLE=1: the vec kernel for prompt passes, as before
+    if (op->src[0]->ne[1] > 1) {
+        static const bool batch_off = getenv("GGML_METAL_FA_DEC_SPARSE_BATCH_DISABLE") != nullptr;
+        return !batch_off && ggml_metal_op_flash_attn_ext_dec_types(op);
     }
 
     return ggml_metal_op_flash_attn_ext_use_dec(op);
@@ -4517,6 +4532,13 @@ size_t ggml_metal_op_flash_attn_ext_extra_blk(const ggml_tensor * op) {
     return res;
 }
 
+// workgroup results per query head the temp buffer holds: 32 per query row for up to 32 rows, at least
+// OP_FLASH_ATTN_EXT_DEC_NWG_MAX (the single-token decode kernel's workgroups for its one row)
+static int64_t ggml_metal_op_flash_attn_ext_tmp_nres(const ggml_tensor * op) {
+    const int64_t ne01 = op->src[0]->ne[1];
+    return std::max<int64_t>(std::min<int64_t>(ne01, 32)*32, OP_FLASH_ATTN_EXT_DEC_NWG_MAX);
+}
+
 size_t ggml_metal_op_flash_attn_ext_extra_tmp(const ggml_tensor * op) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
 
@@ -4533,11 +4555,7 @@ size_t ggml_metal_op_flash_attn_ext_extra_tmp(const ggml_tensor * op) {
 
     // note: always reserve the temp buffer to avoid graph reallocations
     if (true) {
-        const int64_t nwg = 32;
-        const int64_t ne01_max = std::min(ne01, 32);
-
-        // the single-token decode kernel uses up to OP_FLASH_ATTN_EXT_DEC_NWG_MAX workgroups for its one query row
-        const int64_t nres = std::max<int64_t>(ne01_max*nwg, OP_FLASH_ATTN_EXT_DEC_NWG_MAX);
+        const int64_t nres = ggml_metal_op_flash_attn_ext_tmp_nres(op);
 
         // temp buffer for writing the results from each workgroup
         // - ne20: the size of the Value head
@@ -5258,10 +5276,23 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             nwg *= 2;
         }
 
+        // several query rows (sparse prompt pass): the rows' workgroup results must fit the temp buffer, and the rows
+        // already give enough threadgroups
+        if (ne01 > 1) {
+            const int64_t nres = ggml_metal_op_flash_attn_ext_tmp_nres(op);
+            while (nwg > 1 && (int64_t) ne01*nwg > nres) {
+                nwg /= 2;
+            }
+            while (nwg > 1 && (int64_t) ne01*(ne02/ng)*ne03*(nwg/2) >= 2048) {
+                nwg /= 2;
+            }
+        }
+
         const size_t smem = fa_dec_smem(nsg);
 
         GGML_ASSERT(smem <= props_dev->max_theadgroup_memory_size);
         GGML_ASSERT(nwg <= OP_FLASH_ATTN_EXT_DEC_NWG_MAX);
+        GGML_ASSERT((int64_t) ne01*nwg <= ggml_metal_op_flash_attn_ext_tmp_nres(op));
         GGML_ASSERT(ne01*ne02*ne03 == ne1*ne2*ne3);
 
         ggml_metal_kargs_flash_attn_ext_vec args = {
