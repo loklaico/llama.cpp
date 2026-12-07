@@ -1128,7 +1128,8 @@ kernel void kernel_flash_attn_ext_dec(
 // rows, each thread loads one entry and its mask value, and the rows of the block are passed around the simdgroup.
 // the rows are visited in the order of the cache, as in the dense form, so the two give the same results
 //
-// requires (enforced by the host): ne01 == 1, ne11 % 32 == 0, G divides ne02/ne12, a mask shared by the heads,
+// requires (enforced by the host): ne01 == 1 (or the sparse path, where each query row reads its own list),
+//                                  ne11 % 32 == 0, G divides ne02/ne12, a mask shared by the heads,
 //                                  no ALiBi bias, no K/V row lists
 #define FOR_ROWS(x) _Pragma("clang loop unroll(disable)") for (x)
 
