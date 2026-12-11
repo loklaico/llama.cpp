@@ -154,6 +154,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
             /*.tokens      =*/ prompt.tokens.clone(),
             /*.checkpoints =*/ prompt.checkpoints,
             /*.lora        =*/ prompt.lora,
+            /*.routing     =*/ prompt.routing,
         },
         /*.data   =*/ {
             /*.main =*/ std::move(state_data_tgt),

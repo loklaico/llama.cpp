@@ -1218,6 +1218,22 @@ extern "C" {
     // Get the nextn embeddings for the ith token, mirroring llama_get_embeddings_ith()
     LLAMA_API float * llama_get_embeddings_nextn_ith(struct llama_context * ctx, int32_t i);
 
+    // Record, for every token of each decode, the experts each mixture-of-experts layer of the main model ran
+    // (the ids its expert GEMMs read), e.g. for a trainer that replays a sampler's routing. Off by default. On, the
+    // last layer runs every row of a batch, not only its outputs; masked nextn embeddings are refused.
+    LLAMA_API void llama_set_routed_experts(struct llama_context * ctx, bool value);
+
+    // The layers llama_get_routed_experts_ith reports: the main model's MoE layers in order; 0 when off or none
+    LLAMA_API int32_t llama_n_routed_layers(const struct llama_context * ctx);
+
+    // The experts per layer llama_get_routed_experts_ith reports (the model's largest n_expert_used); 0 when off
+    LLAMA_API int32_t llama_n_routed_used(const struct llama_context * ctx);
+
+    // The experts the last decode ran for token i of its batch: [llama_n_routed_layers][max n_expert_used] ids, -1
+    // where a layer did not run that token (or uses fewer experts); NULL when off, out of range, or the decode did not
+    // finish
+    LLAMA_API const int32_t * llama_get_routed_experts_ith(struct llama_context * ctx, int32_t i);
+
     // Set whether the context outputs the input embeddings of a specific layer
     LLAMA_API void llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid, bool value);
 
