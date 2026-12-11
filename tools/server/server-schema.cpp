@@ -36,6 +36,11 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
     add((new field_bool("return_tokens", params.return_tokens))
         ->set_desc("Return the raw generated token ids in the `tokens` field"));
 
+    add((new field_bool("return_routed_experts", params.return_routed_experts))
+        ->set_desc("Return, in `routed_experts`, the experts each mixture-of-experts layer ran at every position the "
+                   "model ran forward (the prompt and the output but its last token): a base64 .npy of shape "
+                   "[positions, layers, experts per position]. Needs a server started with --routed-experts"));
+
     add((new field_bool("return_progress", params.return_progress))
         ->set_desc("Include prompt processing progress events in stream mode"));
 

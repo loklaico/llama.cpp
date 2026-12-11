@@ -21,6 +21,18 @@ struct server_prompt_reuse {
     std::shared_ptr<const common_prompt_checkpoint> ckpt;
 };
 
+// --routed-experts: per position of a prompt, the token it was decoded for and the experts each MoE layer ran
+// (llama_get_routed_experts_ith), so a response can check that each row was computed for its own token
+struct server_routing {
+    std::vector<llama_token> tok; // [n_pos], LLAMA_TOKEN_NULL where nothing is recorded
+    std::vector<int16_t>     ids; // [n_pos][width], -1 where a layer did not run the position
+
+    void clear() {
+        tok.clear();
+        ids.clear();
+    }
+};
+
 struct server_prompt {
     server_tokens tokens;
 
@@ -37,12 +49,15 @@ struct server_prompt {
     int32_t last_user_pos = -1;
     int32_t last_user_end = -1;
 
+    server_routing routing;
+
     void clear() {
         tokens.clear();
         checkpoints.clear();
         n_system = -1;
         last_user_pos = -1;
         last_user_end = -1;
+        routing.clear();
     }
 
     int n_tokens() const {
@@ -57,6 +72,7 @@ struct server_prompt {
             n_system,
             last_user_pos,
             last_user_end,
+            routing,
         };
     }
 
