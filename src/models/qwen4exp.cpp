@@ -1277,7 +1277,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
 
     // keep the cells of the live picked pools and the tail, -inf elsewhere
     // all retained cells are in the token's sequence, so the kq_mask is not needed
-    if (inp_kpool->n_group > 0) {
+    // with no query rows (the MTP head's catch-up batch, where no row gives output) there is no list to make: the
+    // row-list attention takes one stream per list and would divide by zero (a trap on x86), so it keeps the mask
+    // path, whose nodes are all empty
+    if (inp_kpool->n_group > 0 && n_q > 0) {
         GGML_ASSERT(sel_rows != nullptr);
         GGML_ASSERT(kpool*n_top_pool + tail_idxs->ne[0] == inp_kpool->n_sel);
 
