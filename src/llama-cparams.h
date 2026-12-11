@@ -57,6 +57,7 @@ struct llama_cparams {
     bool pipeline_parallel;
     bool training;           // set by llama_opt_init()
     bool moe_random_routing; // benchmark only: random expert ids in the MoE GEMMs
+    bool routed_experts;     // record the experts every main-model MoE layer ran for each token, see llama_set_routed_experts
 
     // attention-cache types, for the graph: a layer's learned cache transform is applied only when its own cache is 4-bit
     ggml_type type_k   = GGML_TYPE_F16;
