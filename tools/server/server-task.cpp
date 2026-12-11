@@ -351,6 +351,12 @@ json server_task_result_cmpl_final::to_json_non_oaicompat() {
     if (!stream && !probs_output.empty()) {
         res["completion_probabilities"] = completion_token_output::probs_vector_to_json(probs_output, post_sampling_probs);
     }
+    if (!routed_experts.empty()) {
+        res["routed_experts"] = routed_experts;
+    }
+    if (!routed_experts_error.empty()) {
+        res["routed_experts_error"] = routed_experts_error;
+    }
     return response_fields.empty() ? res : json_get_nested_values(response_fields, res);
 }
 

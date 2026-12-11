@@ -213,6 +213,7 @@ llama_context::llama_context(
     cparams.yarn_beta_slow          = params.yarn_beta_slow   >= 0.0f ? params.yarn_beta_slow   : hparams.yarn_beta_slow;
     cparams.embeddings              = params.embeddings;
     cparams.embeddings_nextn        = false;
+    cparams.routed_experts          = false;
     cparams.embeddings_nextn_masked = false;
     cparams.offload_kqv             = params.offload_kqv;
     cparams.no_perf                 = params.no_perf;
@@ -1463,6 +1464,69 @@ void llama_context::set_embeddings_nextn(bool value, bool masked) {
     }
 }
 
+void llama_context::set_routed_experts(bool value) {
+    LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
+
+    if (cparams.routed_experts != value) {
+        // the copies are graph outputs, and the last MoE layer then runs every row
+        sched_need_reserve = true;
+    }
+
+    cparams.routed_experts = value;
+
+    const auto & hparams = model.hparams;
+    routed_layer.assign(hparams.n_layer(), -1);
+    if (value) {
+        int32_t n = 0;
+        for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+            if (model.layers[il].ffn_gate_inp != nullptr) {
+                routed_layer[il] = n++;
+            }
+        }
+    }
+
+    routed_stage.clear();
+    routed_batch_idxs.clear();
+    routed_ubatches.clear();
+    routed_out.clear();
+    routed_n_tokens = 0;
+    routed_ready    = false;
+}
+
+int32_t llama_context::n_routed_layers() const {
+    int32_t n = 0;
+    for (const int32_t l : routed_layer) {
+        n += l >= 0;
+    }
+    return cparams.routed_experts ? n : 0;
+}
+
+const int32_t * llama_context::get_routed_experts_ith(int32_t i) {
+    const int32_t n_layers = n_routed_layers();
+    const int32_t n_used   = (int32_t) model.hparams.n_expert_used_max();
+    const size_t  width    = (size_t) n_layers * n_used;
+
+    if (n_layers == 0 || i < 0 || i >= routed_n_tokens) {
+        return nullptr;
+    }
+
+    if (!routed_ready) {
+        routed_out.assign((size_t) routed_n_tokens*width, -1);
+        for (const auto & [start, n_tok] : routed_ubatches) {
+            const int32_t * block = routed_stage.data() + (size_t) start*width;
+            for (int32_t t = 0; t < n_tok; ++t) {
+                int32_t * dst = routed_out.data() + (size_t) routed_batch_idxs[start + t]*width;
+                for (int32_t l = 0; l < n_layers; ++l) {
+                    std::copy_n(block + ((size_t) l*n_tok + t)*n_used, n_used, dst + (size_t) l*n_used);
+                }
+            }
+        }
+        routed_ready = true;
+    }
+
+    return routed_out.data() + (size_t) i*width;
+}
+
 void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
     LLAMA_LOG_DEBUG("%s: lid = %d, enable = %d\n", __func__, lid, enable);
 
@@ -2302,6 +2366,22 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     output_swaps.clear();
     embd_batch_idxs.clear();
 
+    // see llama_set_routed_experts
+    const int32_t n_routed      = n_routed_layers();
+    const int32_t n_routed_used = (int32_t) model.hparams.n_expert_used_max();
+    const size_t  routed_width  = (size_t) n_routed*n_routed_used;
+    routed_n_tokens = 0;
+    routed_ready    = false;
+    routed_batch_idxs.clear();
+    routed_ubatches.clear();
+    if (n_routed > 0) {
+        if (cparams.embeddings_nextn && cparams.embeddings_nextn_masked) {
+            LLAMA_LOG_ERROR("%s: routed experts need every row of the last layer, masked nextn embeddings keep only the outputs\n", __func__);
+            return -1;
+        }
+        routed_stage.assign((size_t) n_tokens_all*routed_width, -1);
+    }
+
     sched_reserve();
 
     bool did_optimize = false;
@@ -2579,6 +2659,28 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             embd_batch_idxs.insert(embd_batch_idxs.end(), batch_idxs.begin(), batch_idxs.end());
         }
 
+        // the ids each MoE layer ran (see llama_set_routed_experts); a layer that ran fewer rows stays -1
+        if (n_routed > 0) {
+            GGML_ASSERT(ubatch.data && ubatch.data->batch_idxs.size() == ubatch.n_tokens);
+            GGML_ASSERT(routed_batch_idxs.size() == (size_t) n_tokens_prev);
+
+            int32_t * block = routed_stage.data() + (size_t) n_tokens_prev*routed_width;
+            for (const auto & [il, t] : res->t_routed) {
+                const int32_t l = il < (int) routed_layer.size() ? routed_layer[il] : -1;
+                if (l < 0 || t->type != GGML_TYPE_I32 || t->ne[0] != n_routed_used || t->ne[1] != (int64_t) ubatch.n_tokens) {
+                    continue;
+                }
+                ggml_backend_t backend_r = ggml_backend_sched_get_tensor_backend(sched.get(), t);
+                GGML_ASSERT(backend_r != nullptr);
+                ggml_backend_tensor_get_async(backend_r, t, block + (size_t) l*ubatch.n_tokens*n_routed_used, 0,
+                        (size_t) ubatch.n_tokens*n_routed_used*sizeof(int32_t));
+            }
+
+            routed_ubatches.emplace_back((int32_t) n_tokens_prev, (int32_t) ubatch.n_tokens);
+            const auto & batch_idxs = ubatch.data->batch_idxs;
+            routed_batch_idxs.insert(routed_batch_idxs.end(), batch_idxs.begin(), batch_idxs.end());
+        }
+
         if (has_samplers) {
             const auto stride = n_vocab;
 
@@ -2592,6 +2694,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         n_outputs_prev += n_outputs;
         n_tokens_prev  += ubatch.n_tokens;
     } while (mctx->next());
+
+    if (n_routed > 0) {
+        GGML_ASSERT(routed_batch_idxs.size() == n_tokens_all);
+        routed_n_tokens = (int32_t) n_tokens_all;
+    }
 
     if (layer_inp_dev && ev_layer_inp_written) {
         ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
@@ -4959,6 +5066,24 @@ float * llama_get_embeddings_nextn_ith(llama_context * ctx, int32_t i) {
     ctx->synchronize();
 
     return ctx->get_embeddings_nextn_ith(i);
+}
+
+void llama_set_routed_experts(llama_context * ctx, bool value) {
+    ctx->set_routed_experts(value);
+}
+
+int32_t llama_n_routed_layers(const llama_context * ctx) {
+    return ctx->n_routed_layers();
+}
+
+int32_t llama_n_routed_used(const llama_context * ctx) {
+    return ctx->n_routed_layers() > 0 ? (int32_t) llama_get_model(ctx)->hparams.n_expert_used_max() : 0;
+}
+
+const int32_t * llama_get_routed_experts_ith(llama_context * ctx, int32_t i) {
+    ctx->synchronize();
+
+    return ctx->get_routed_experts_ith(i);
 }
 
 float * llama_get_embeddings_layer_inp(llama_context * ctx, uint32_t lid) {

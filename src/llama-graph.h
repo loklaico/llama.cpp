@@ -1076,6 +1076,9 @@ public:
     // [0] is the LLAMA_MOE_RANDOM_ROUTING input, the rest are views of it
     std::vector<ggml_tensor *> t_moe_ids;
 
+    // cparams.routed_experts: (layer, [n_expert_used, n_rows] I32 copy of the ids its expert GEMMs ran), main layers only
+    std::vector<std::pair<int, ggml_tensor *>> t_routed;
+
     std::vector<llm_graph_input_ptr> inputs;
     std::vector<llm_graph_fused_node> fused_nodes;
 
@@ -1206,13 +1209,15 @@ struct llm_graph_context {
     void cb(ggml_tensor * cur, const char * name, int il) const;
 
     // true when the last layer must be narrowed to the output rows before the nextn hidden state is captured
+    // (not with routed_experts: the last MoE layer then runs every row, so each token has its routing)
     bool crop_before_nextn(const ggml_tensor * inp_out_ids) const {
-        return inp_out_ids != nullptr && (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked);
+        return inp_out_ids != nullptr && !cparams.routed_experts &&
+               (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked);
     }
 
     // true when the nextn hidden state must be narrowed to the output rows after it is captured
     bool crop_after_nextn(const ggml_tensor * inp_out_ids) const {
-        return inp_out_ids != nullptr && cparams.embeddings_nextn && !cparams.embeddings_nextn_masked;
+        return inp_out_ids != nullptr && !crop_before_nextn(inp_out_ids);
     }
 
     //

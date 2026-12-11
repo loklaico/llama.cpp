@@ -92,6 +92,10 @@ struct llama_context {
     float * get_embeddings_nextn();
     float * get_embeddings_nextn_ith(int32_t i);
 
+    // see llama_set_routed_experts
+    const int32_t * get_routed_experts_ith(int32_t i);
+    int32_t n_routed_layers() const;
+
     float * get_embeddings_layer_inp(uint32_t lid);
 
     ggml_tensor * get_layer_inp_dev() const { return layer_inp_dev; }
@@ -123,6 +127,7 @@ struct llama_context {
 
     void set_embeddings (bool value);
     void set_embeddings_nextn(bool value, bool masked);
+    void set_routed_experts(bool value);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
     void set_embeddings_layer_inp_dev(bool value);
 
@@ -366,6 +371,16 @@ private:
     // populated when cparams.output_layer_inp[il] is true
     std::vector<buffer_view<float>> embd_layer_inp;
     std::vector<int32_t> embd_batch_idxs; // extracted index -> original batch index
+
+    // cparams.routed_experts: the last decode's expert ids, [token][routed layer][n_expert_used], -1 where a layer did
+    // not run a token. Copied per ubatch (in ubatch order, with routed_batch_idxs) and put in batch order on first read.
+    std::vector<int32_t> routed_layer;      // il -> routed layer index, -1 for a layer without experts
+    std::vector<int32_t> routed_stage;      // per ubatch [routed layer][token][n_expert_used], ubatches in order
+    std::vector<int32_t> routed_batch_idxs; // ubatch order -> original batch index
+    std::vector<std::pair<int32_t, int32_t>> routed_ubatches; // (first token in ubatch order, n_tokens)
+    std::vector<int32_t> routed_out;        // batch order
+    int32_t routed_n_tokens = 0;            // tokens of the last decode, 0 if it did not finish
+    bool routed_ready = false;              // routed_out holds the last decode
 
     struct sampling_info {
         // !samplers.empty() to check if any samplers are active

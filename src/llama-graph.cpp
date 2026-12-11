@@ -1637,6 +1637,7 @@ void llm_graph_result::reset() {
     t_candidates.clear();
     t_sampling_all.clear();
     t_moe_ids.clear();
+    t_routed.clear();
 
     params = {};
 
@@ -2590,6 +2591,15 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         if (down_exps->buffer && ggml_backend_buffer_is_host(down_exps->buffer)) {
             selected_experts = ggml_cont(ctx0, selected_experts);
         }
+    }
+
+    // the ids the expert GEMMs below run, copied out of the argsort view (its buffer may be reused) for the caller
+    if (cparams.routed_experts && il >= 0 && il < (int) hparams.n_layer()) {
+        ggml_tensor * routed = ggml_cont(ctx0, selected_experts);
+        cb(routed, "ffn_moe_routed", il);
+        ggml_set_output(routed);
+        ggml_build_forward_expand(gf, routed);
+        res->t_routed.emplace_back(il, routed);
     }
 
     // compute the expert input before the slot lookup, so that the scheduler prefetches it for the CPU part (the router can read a different tensor)

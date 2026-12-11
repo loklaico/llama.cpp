@@ -1116,6 +1116,10 @@ private:
 
     server_batch batch;
 
+    // --routed-experts: the routing row of one position is routed_layers x routed_used ids (0 when off)
+    int32_t routed_layers = 0;
+    int32_t routed_used   = 0;
+
     llama_model   * model_dft = nullptr;
     llama_context * ctx_dft   = nullptr;
 
@@ -1355,6 +1359,30 @@ private:
         }
 
         vocab = llama_model_get_vocab(model_tgt);
+
+        if (params_base.routed_experts) {
+            if (has_spec) {
+                SRV_ERR("%s", "--routed-experts records the target model's routing, speculative decoding is not supported with it\n");
+                return false;
+            }
+            llama_set_routed_experts(ctx_tgt, true);
+            routed_layers = llama_n_routed_layers(ctx_tgt);
+            routed_used   = llama_n_routed_used(ctx_tgt);
+            if (routed_layers == 0 || routed_used == 0) {
+                SRV_ERR("%s", "--routed-experts: the model has no mixture-of-experts layers\n");
+                return false;
+            }
+            // a shifted or reused position would no longer be where its routing was recorded
+            if (params_base.ctx_shift) {
+                params_base.ctx_shift = false;
+                SRV_WRN("%s\n", "ctx_shift is not supported with --routed-experts, it will be disabled");
+            }
+            if (params_base.n_cache_reuse) {
+                params_base.n_cache_reuse = 0;
+                SRV_WRN("%s\n", "cache_reuse is not supported with --routed-experts, it will be disabled");
+            }
+            SRV_INF("recording routed experts: %d layers x %d experts per position\n", routed_layers, routed_used);
+        }
 
         try {
             decision.init(model_tgt);
@@ -2137,7 +2165,7 @@ private:
         slot.sampled = result.tok;
 
         slot.generated.append(token_str, result.tok);
-        if (slot.task->params.return_tokens) {
+        if (slot.task->params.return_tokens || slot.task->params.return_routed_experts) {
             slot.generated_tokens.push_back(result.tok);
         }
         slot.has_next_token = true;
@@ -2397,6 +2425,94 @@ private:
         queue_results.send(std::move(res));
     }
 
+    // --routed-experts: keep, at each decoded position of its slot, the token and the experts every MoE layer ran
+    void record_routing(int32_t n_tokens, int32_t off) {
+        if (routed_layers == 0) {
+            return;
+        }
+        const size_t width = (size_t) routed_layers*routed_used;
+        for (int32_t i = 0; i < n_tokens; ++i) {
+            const auto & t = batch.tokens[off + i];
+            server_slot * slot = get_slot_by_id(t.id_slot);
+            if (slot == nullptr || t.pos[0] < 0) {
+                continue;
+            }
+            const int32_t * ids = llama_get_routed_experts_ith(ctx_tgt, i);
+            auto & r = slot->prompt.routing;
+            const size_t p = (size_t) t.pos[0];
+            if (r.tok.size() <= p) {
+                r.tok.resize(p + 1, LLAMA_TOKEN_NULL);
+                r.ids.resize((p + 1)*width, -1);
+            }
+            // an embedding row (media) has no token to check its routing against
+            r.tok[p] = ids != nullptr && t.i_embd < 0 ? t.token : LLAMA_TOKEN_NULL;
+            for (size_t j = 0; j < width; ++j) {
+                r.ids[p*width + j] = ids != nullptr ? (int16_t) ids[j] : -1;
+            }
+        }
+    }
+
+    // the routing of every position the request ran forward (its prompt, then its output but the last token), as a
+    // base64 .npy [positions, layers, experts]; or, in `error`, the first position that has none for its own token
+    void routing_npy_b64(const server_slot & slot, std::string & out, std::string & error) const {
+        if (routed_layers == 0) {
+            error = "the server records no routing: start it with --routed-experts";
+            return;
+        }
+        const server_tokens & prompt = slot.task->tokens;
+        if (prompt.has_mtmd) {
+            error = "routing is not returned for a prompt with media";
+            return;
+        }
+        if (slot.truncated) {
+            error = "the prompt was truncated";
+            return;
+        }
+        const auto & gen = slot.generated_tokens;
+        const size_t n_prompt = prompt.size();
+        const size_t n_pos    = n_prompt + gen.size() - 1;
+        const size_t width    = (size_t) routed_layers*routed_used;
+        const auto & r = slot.prompt.routing;
+
+        int32_t max_id = 0;
+        for (size_t p = 0; p < n_pos; ++p) {
+            const llama_token want = p < n_prompt ? prompt[p] : gen[p - n_prompt];
+            if (p >= r.tok.size() || r.tok[p] != want) {
+                error = string_format("position %zu has no routing recorded for its token", p);
+                return;
+            }
+            for (size_t j = 0; j < width; ++j) {
+                const int16_t id = r.ids[p*width + j];
+                if (id < 0) {
+                    error = string_format("position %zu: a layer did not run it", p);
+                    return;
+                }
+                max_id = std::max<int32_t>(max_id, id);
+            }
+        }
+
+        // .npy version 1.0: magic, header length, a dict padded with spaces to a 64-byte boundary, then the data
+        const bool u1 = max_id < 256;
+        std::string header = string_format("{'descr': '%s', 'fortran_order': False, 'shape': (%zu, %d, %d), }",
+                u1 ? "|u1" : "<u2", n_pos, routed_layers, routed_used);
+        const size_t pad = 64 - (10 + header.size() + 1) % 64;
+        header += std::string(pad % 64, ' ') + "\n";
+
+        std::string npy = std::string("\x93NUMPY\x01\x00", 8);
+        npy += (char) (header.size() & 0xff);
+        npy += (char) (header.size() >> 8);
+        npy += header;
+        npy.reserve(npy.size() + n_pos*width*(u1 ? 1 : 2));
+        for (size_t k = 0; k < n_pos*width; ++k) {
+            const uint16_t id = (uint16_t) r.ids[k];
+            npy += (char) (id & 0xff);
+            if (!u1) {
+                npy += (char) (id >> 8);
+            }
+        }
+        out = base64::encode(npy.data(), npy.size());
+    }
+
     void send_final_response(server_slot & slot) {
         auto res = std::make_unique<server_task_result_cmpl_final>();
 
@@ -2408,6 +2524,13 @@ private:
         // keep copy of last generated text for debugging purposes
         if (slots_debug) {
             slot.debug_generated_text = slot.generated.text;
+        }
+
+        if (slot.task->params.return_routed_experts) {
+            routing_npy_b64(slot, res->routed_experts, res->routed_experts_error);
+            if (!slot.task->params.return_tokens) {
+                slot.generated_tokens.clear();
+            }
         }
 
         // in stream mode, content and tokens are already in last partial chunk
@@ -4810,6 +4933,8 @@ private:
     }
 
     void post_decode(int32_t n_batch_tokens, int32_t off) {
+        record_routing(n_batch_tokens, off);
+
         // for checking if a given batch index is inside the current sub-batch
         auto is_inside_view = [&](int32_t idx) {
             return idx >= off && idx < off + n_batch_tokens;

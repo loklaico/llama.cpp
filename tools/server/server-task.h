@@ -79,6 +79,7 @@ struct task_params {
     bool include_usage   = false;
     bool cache_prompt    = true; // remember the prompt to avoid reprocessing all prompt
     bool return_tokens   = false;
+    bool return_routed_experts = false; // see --routed-experts
     bool return_progress = false;
 
     int32_t sse_ping_interval = 30; // seconds between SSE comment pings while the stream stays silent, -1 disables
@@ -412,6 +413,11 @@ struct completion_token_output {
 struct server_task_result_cmpl_final : server_task_result {
     common_chat_input content;
     llama_tokens tokens;
+
+    // return_routed_experts: base64 .npy [n_prompt + n_decoded - 1, n_layers, n_used] (u1, or <u2 past 255 experts),
+    // or why there is none
+    std::string routed_experts;
+    std::string routed_experts_error;
 
     bool stream;
     bool include_usage;
